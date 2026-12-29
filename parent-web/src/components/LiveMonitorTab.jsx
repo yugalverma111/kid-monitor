@@ -11,6 +11,9 @@ import {
   Maximize2,
   Radio,
   AlertCircle,
+  ShieldAlert,
+  Bell,
+  CheckCircle2,
 } from 'lucide-react';
 
 const RTC_CONFIG = {
@@ -55,6 +58,8 @@ export default function LiveMonitorTab({
   const [errorDetail, setErrorDetail] = useState('');
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
+  const [screenAuthorized, setScreenAuthorized] = useState(null); // null | true | false
+  const [promptSentMsg, setPromptSentMsg] = useState('');
 
   useEffect(() => {
     if (videoRef.current) {
@@ -96,6 +101,10 @@ export default function LiveMonitorTab({
         if (evt.mode !== undefined) setActiveMode(evt.mode || null);
         if (evt.facing) setFacing(evt.facing);
         if (typeof evt.ringing === 'boolean') setRinging(evt.ringing);
+        if (typeof evt.screenAuthorized === 'boolean') {
+          setScreenAuthorized(evt.screenAuthorized);
+          if (evt.screenAuthorized) setPromptSentMsg('');
+        }
         if (evt.message) {
           setStatusMessage(evt.message);
           if (evt.state === 'error') setErrorDetail(evt.message);
@@ -197,6 +206,28 @@ export default function LiveMonitorTab({
     });
   }, [subscribeWs, device?.id, sendWsMessage]);
 
+  useEffect(() => {
+    if (!wsConnected || !device?.id) return;
+    sendWsMessage({
+      type: 'command',
+      deviceId: device.id,
+      action: 'get_live_status',
+    });
+  }, [wsConnected, device?.id, sendWsMessage]);
+
+  function sendScreenPrompt() {
+    if (!wsConnected) {
+      setErrorDetail('WebSocket disconnected. Reconnecting to server…');
+      return;
+    }
+    sendWsMessage({
+      type: 'command',
+      deviceId: device.id,
+      action: 'prompt_screen_permission',
+    });
+    setPromptSentMsg('Prompt sent to S23 FE — tap the notification on the phone to allow screen sharing.');
+  }
+
   function sendCommand(action, extra = {}) {
     if (!wsConnected) {
       const msg = 'WebSocket disconnected. Reconnecting to local server…';
@@ -234,6 +265,36 @@ export default function LiveMonitorTab({
 
   return (
     <div className="space-y-4">
+      {screenAuthorized === false && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div>
+              <p className="text-xs font-bold">Screen sharing permission needed on device</p>
+              <p className="mt-0.5 text-[11px] text-amber-800/80 dark:text-amber-200/80">
+                {promptSentMsg ||
+                  'Send a one-tap notification prompt to open the standard Android screen-capture consent dialog on the S23 FE.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={sendScreenPrompt}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-700"
+          >
+            <Bell className="h-3.5 w-3.5" />
+            <span>Send Prompt to Phone</span>
+          </button>
+        </div>
+      )}
+
+      {screenAuthorized === true && (
+        <div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-2 text-xs font-medium text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <span>Screen sharing authorized — switching between Screen &amp; Camera reuses the active MediaProjection session.</span>
+        </div>
+      )}
+
       {errorDetail && (
         <div className="flex items-start gap-2.5 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
@@ -357,11 +418,17 @@ export default function LiveMonitorTab({
           </div>
         </button>
 
-        <button type="button" onClick={() => sendCommand('start_screen')} className="flex flex-col items-start gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 text-left shadow-sm hover:border-sky-400 dark:border-slate-800 dark:bg-slate-900">
+        <button
+          type="button"
+          onClick={() => (screenAuthorized === false ? sendScreenPrompt() : sendCommand('start_screen'))}
+          className="flex flex-col items-start gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 text-left shadow-sm hover:border-sky-400 dark:border-slate-800 dark:bg-slate-900"
+        >
           <div className="rounded-xl bg-sky-50 p-2.5 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400"><MonitorSmartphone className="h-5 w-5" /></div>
           <div>
             <p className="text-sm font-bold text-slate-900 dark:text-white">Screen Mirroring</p>
-            <p className="text-xs text-slate-500">480x854 @ 20fps (reusable)</p>
+            <p className="text-xs text-slate-500">
+              {screenAuthorized === false ? 'Tap to send consent prompt' : '480x854 @ 20fps (reusable)'}
+            </p>
           </div>
         </button>
       </div>

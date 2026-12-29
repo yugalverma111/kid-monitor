@@ -126,9 +126,11 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK && result.data != null) {
             MediaProjectionHolder.setToken(result.resultCode, result.data)
-            Toast.makeText(this, "Screen mirroring authorized for this session!", Toast.LENGTH_SHORT).show()
+            LiveStreamService.notifyScreenAuthorized(this)
+            Toast.makeText(this, "Screen sharing authorized for this session!", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "Screen mirroring authorization cancelled.", Toast.LENGTH_SHORT).show()
+            LiveStreamService.notifyScreenDenied(this)
+            Toast.makeText(this, "Screen sharing authorization cancelled.", Toast.LENGTH_SHORT).show()
         }
         updatePermissionButtons()
     }
@@ -162,6 +164,26 @@ class MainActivity : AppCompatActivity() {
             ensureServiceRunning()
         } else {
             maybeRequestNotificationPermission()
+        }
+        maybeHandleScreenPromptIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        maybeHandleScreenPromptIntent(intent)
+    }
+
+    private fun maybeHandleScreenPromptIntent(incoming: Intent?) {
+        if (incoming?.getBooleanExtra(EXTRA_REQUEST_SCREEN_PERMISSION, false) != true) return
+        incoming.removeExtra(EXTRA_REQUEST_SCREEN_PERMISSION)
+        if (MediaProjectionHolder.hasToken()) {
+            LiveStreamService.notifyScreenAuthorized(this)
+            return
+        }
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        if (mpm != null) {
+            screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
         }
     }
 
@@ -615,5 +637,10 @@ class MainActivity : AppCompatActivity() {
             else -> if (isCharging) "Charging" else "Battery"
         }
         return Triple(pct, isCharging, chargeType)
+    }
+
+    companion object {
+        const val EXTRA_REQUEST_SCREEN_PERMISSION =
+            "com.family.kidmonitor.extra.REQUEST_SCREEN_PERMISSION"
     }
 }
