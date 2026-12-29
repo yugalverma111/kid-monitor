@@ -11,16 +11,18 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Scans Samsung Auto Call Recorder folders (`/Recordings/Call/` and `/Call/`) via
  * MediaStore.Audio (Android 13–16 friendly) with direct File fallback, and uploads
- * new recordings once to the server so they attach directly to matching call logs.
+ * ALL un-synced recordings sequentially so nothing is capped or dropped.
  */
 object CallRecordingHelper {
 
     private const val TAG = "KidCallRecordings"
     private const val MAX_FILE_BYTES = 24 * 1024 * 1024
+    private val isScanning = AtomicBoolean(false)
 
     fun hasAudioPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -34,53 +36,58 @@ object CallRecordingHelper {
 
     fun scanAndUploadNew(context: Context) {
         if (!hasAudioPermission(context)) return
-        val prefs = DevicePrefs(context)
-        val alreadyUploaded = prefs.uploadedRecordings.toMutableSet()
+        if (!isScanning.compareAndSet(false, true)) return
 
-        // 1) MediaStore.Audio scan (preferred on Android 14/15/16)
-        scanMediaStore(context, alreadyUploaded) { key ->
-            alreadyUploaded.add(key)
-            prefs.uploadedRecordings = alreadyUploaded
-        }
+        try {
+            val prefs = DevicePrefs(context)
+            val alreadyUploaded = prefs.uploadedRecordings.toMutableSet()
 
-        // 2) Direct folder fallback for Samsung paths
-        val roots = listOf(
-            File(Environment.getExternalStorageDirectory(), "Recordings/Call"),
-            File(Environment.getExternalStorageDirectory(), "Call"),
-            File(Environment.getExternalStorageDirectory(), "Music/CallRecordings")
-        )
-        for (dir in roots) {
-            if (!dir.exists() || !dir.isDirectory) continue
-            val files = dir.listFiles()
-                ?.filter { it.isFile && isAudioFile(it.name) }
-                ?.sortedByDescending { it.lastModified() }
-                ?.take(15)
-                ?: continue
-            for (file in files) {
-                val key = "file:${file.name}:${file.length()}"
-                if (key in alreadyUploaded) continue
-                if (file.length() == 0L || file.length() > MAX_FILE_BYTES) continue
-                val bytes = try {
-                    file.readBytes()
-                } catch (_: Exception) {
-                    continue
-                }
-                val phoneHint = extractPhoneHint(file.name)
-                ServerClient.uploadCallRecording(
-                    context = context,
-                    fileName = file.name,
-                    mimeType = guessMime(file.name),
-                    bytes = bytes,
-                    recordedAt = file.lastModified(),
-                    durationSec = 0,
-                    phoneHint = phoneHint
-                ) { ok ->
+            // 1) MediaStore.Audio scan (preferred on Android 14/15/16) — NO artificial cap
+            scanMediaStore(context, alreadyUploaded) { key ->
+                alreadyUploaded.add(key)
+                prefs.uploadedRecordings = alreadyUploaded
+            }
+
+            // 2) Direct folder fallback for Samsung paths — NO artificial cap
+            val roots = listOf(
+                File(Environment.getExternalStorageDirectory(), "Recordings/Call"),
+                File(Environment.getExternalStorageDirectory(), "Call"),
+                File(Environment.getExternalStorageDirectory(), "Music/CallRecordings")
+            )
+            for (dir in roots) {
+                if (!dir.exists() || !dir.isDirectory) continue
+                val files = dir.listFiles()
+                    ?.filter { it.isFile && isAudioFile(it.name) }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?: continue
+                for (file in files) {
+                    if (!prefs.isPaired) break
+                    val key = "file:${file.name}:${file.length()}"
+                    if (key in alreadyUploaded) continue
+                    if (file.length() == 0L || file.length() > MAX_FILE_BYTES) continue
+                    val bytes = try {
+                        file.readBytes()
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    val phoneHint = extractPhoneHint(file.name)
+                    val ok = ServerClient.uploadCallRecordingBlocking(
+                        context = context,
+                        fileName = file.name,
+                        mimeType = guessMime(file.name),
+                        bytes = bytes,
+                        recordedAt = file.lastModified(),
+                        durationSec = 0,
+                        phoneHint = phoneHint
+                    )
                     if (ok) {
                         alreadyUploaded.add(key)
                         prefs.uploadedRecordings = alreadyUploaded
                     }
                 }
             }
+        } finally {
+            isScanning.set(false)
         }
     }
 
@@ -100,12 +107,13 @@ object CallRecordingHelper {
             MediaStore.Audio.Media.RELATIVE_PATH
         )
         val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
         } else null
         val selectionArgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            arrayOf("%Recordings/Call%", "%/Call%")
+            arrayOf("%Recordings/Call%", "%/Call%", "%CallRecordings%")
         } else null
 
+        val prefs = DevicePrefs(context)
         try {
             context.contentResolver.query(
                 uri,
@@ -121,9 +129,7 @@ object CallRecordingHelper {
                 val modCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
                 val durCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
 
-                var inspected = 0
-                while (cursor.moveToNext() && inspected < 15) {
-                    inspected += 1
+                while (cursor.moveToNext() && prefs.isPaired) {
                     val id = if (idCol >= 0) cursor.getLong(idCol) else continue
                     val name = if (nameCol >= 0) cursor.getString(nameCol) ?: "call_$id.m4a" else "call_$id.m4a"
                     val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
@@ -140,7 +146,7 @@ object CallRecordingHelper {
                     val bytes = readBytes(context, itemUri) ?: continue
                     val phoneHint = extractPhoneHint(name)
 
-                    ServerClient.uploadCallRecording(
+                    val ok = ServerClient.uploadCallRecordingBlocking(
                         context = context,
                         fileName = name,
                         mimeType = mime,
@@ -148,9 +154,8 @@ object CallRecordingHelper {
                         recordedAt = recordedAt,
                         durationSec = (durMs / 1000L).toInt(),
                         phoneHint = phoneHint
-                    ) { ok ->
-                        if (ok) onUploaded(key)
-                    }
+                    )
+                    if (ok) onUploaded(key)
                 }
             }
         } catch (e: Exception) {

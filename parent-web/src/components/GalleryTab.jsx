@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Image, Video, X, Download, Loader2, Trash2, Pencil, Check } from 'lucide-react';
 import { apiRequest, getApiBase, getToken } from '../api';
 import { formatTimestamp } from '../utils/formatters';
+
+const PAGE_SIZE = 40;
 
 function formatBytes(bytes) {
   if (!bytes) return '—';
@@ -12,7 +14,11 @@ function formatBytes(bytes) {
 
 export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnected, refreshTick }) {
   const [items, setItems] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [allTotal, setAllTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState(null); // { ok: boolean, message: string }
   const [filterType, setFilterType] = useState('ALL');
@@ -44,23 +50,45 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
     };
   }, []);
 
-  async function fetchGallery() {
-    if (!device?.id) return;
-    try {
-      const data = await apiRequest(`/api/devices/${encodeURIComponent(device.id)}/gallery?limit=80`);
-      setItems(data.items || []);
-    } catch (err) {
-      setError(err?.message || 'Unable to load gallery metadata.');
-    } finally {
-      setLoading(false);
-    }
-  }
+  const fetchGallery = useCallback(
+    async ({ offset = 0, append = false } = {}) => {
+      if (!device?.id) return;
+      if (append) setLoadingMore(true);
+      try {
+        const params = new URLSearchParams({
+          limit: String(PAGE_SIZE),
+          offset: String(offset),
+        });
+        if (filterType === 'image' || filterType === 'video') {
+          params.set('type', filterType);
+        }
+        const data = await apiRequest(
+          `/api/devices/${encodeURIComponent(device.id)}/gallery?${params.toString()}`
+        );
+        const rows = data.items || [];
+        setItems((prev) => {
+          if (!append) return rows;
+          const seen = new Set(prev.map((it) => it.mediaId));
+          return [...prev, ...rows.filter((it) => !seen.has(it.mediaId))];
+        });
+        setTotal(Number(data.total ?? rows.length));
+        setAllTotal(Number(data.allTotal ?? data.total ?? rows.length));
+        setHasMore(Boolean(data.hasMore));
+      } catch (err) {
+        setError(err?.message || 'Unable to load gallery metadata.');
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [device?.id, filterType]
+  );
 
   useEffect(() => {
     setLoading(true);
     setError('');
-    fetchGallery();
-  }, [device?.id, refreshTick]);
+    fetchGallery({ offset: 0, append: false });
+  }, [fetchGallery, refreshTick]);
 
   function triggerDownload(url, fileName) {
     const a = document.createElement('a');
@@ -83,11 +111,29 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
           prev && prev.mediaId === updated.mediaId ? { ...prev, ...updated } : prev
         );
       } else {
-        fetchGallery();
+        if (Number.isFinite(lastEvent.total)) {
+          const nextTotal = Number(lastEvent.total);
+          setAllTotal(nextTotal);
+          if (filterType === 'ALL') {
+            setTotal(nextTotal);
+            setHasMore((prev) => prev || items.length < nextTotal);
+          }
+        }
+        // Only auto-reload page 1 while user hasn't scrolled deep into Load More pages
+        if (items.length <= PAGE_SIZE) {
+          fetchGallery({ offset: 0, append: false });
+        }
       }
     } else if (lastEvent.type === 'gallery_deleted' && lastEvent.mediaId) {
       const removedId = lastEvent.mediaId;
-      setItems((prev) => prev.filter((it) => it.mediaId !== removedId));
+      setItems((prev) => {
+        const exists = prev.some((it) => it.mediaId === removedId);
+        if (exists) {
+          setTotal((t) => Math.max(0, t - 1));
+          setAllTotal((t) => Math.max(0, t - 1));
+        }
+        return prev.filter((it) => it.mediaId !== removedId);
+      });
       setSelectedItem((prev) => {
         if (prev && prev.mediaId === removedId) {
           setFullMediaUrl('');
@@ -97,7 +143,10 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
         return prev;
       });
     } else if (lastEvent.type === 'media_action_result') {
-      showToast(Boolean(lastEvent.ok), lastEvent.message || (lastEvent.ok ? 'Done on S23 FE.' : 'Action failed on S23 FE.'));
+      showToast(
+        Boolean(lastEvent.ok),
+        lastEvent.message || (lastEvent.ok ? 'Done on S23 FE.' : 'Action failed on S23 FE.')
+      );
     } else if (
       lastEvent.type === 'media_ready' &&
       selectedItem &&
@@ -112,7 +161,7 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
         triggerDownload(url, selectedItem.name);
       }
     }
-  }, [lastEvent, device?.id, selectedItem]);
+  }, [lastEvent, device?.id, selectedItem, filterType, items.length, fetchGallery]);
 
   function openItem(item) {
     setSelectedItem(item);
@@ -223,6 +272,8 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
         { method: 'DELETE' }
       );
       setItems((prev) => prev.filter((it) => it.mediaId !== item.mediaId));
+      setTotal((t) => Math.max(0, t - 1));
+      setAllTotal((t) => Math.max(0, t - 1));
       if (selectedItem?.mediaId === item.mediaId) {
         setSelectedItem(null);
         setFullMediaUrl('');
@@ -236,17 +287,14 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
     }
   }
 
-  const filtered = useMemo(() => {
-    if (filterType === 'ALL') return items;
-    return items.filter((i) => i.mediaType === filterType);
-  }, [items, filterType]);
+  const remaining = Math.max(0, total - items.length);
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-slate-200/80 bg-white p-4 shadow-soft dark:border-slate-800 dark:bg-slate-900 sm:p-5">
         <div className="flex gap-1.5">
           {[
-            { id: 'ALL', label: `All (${items.length})` },
+            { id: 'ALL', label: `All (${allTotal.toLocaleString()})` },
             { id: 'image', label: 'Photos' },
             { id: 'video', label: 'Videos' },
           ].map((f) => (
@@ -265,7 +313,20 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
           ))}
         </div>
         <span className="text-xs text-slate-400">
-          Tap a photo/video for full resolution, or use quick Rename &amp; Delete actions
+          {!loading && total > 0 ? (
+            <>
+              Showing{' '}
+              <strong className="text-slate-600 dark:text-slate-300">
+                {items.length.toLocaleString()}
+              </strong>{' '}
+              of{' '}
+              <strong className="text-slate-600 dark:text-slate-300">
+                {total.toLocaleString()}
+              </strong>
+            </>
+          ) : (
+            'Tap any item for full resolution, Rename & Delete'
+          )}
         </span>
       </div>
 
@@ -298,89 +359,106 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
         <div className="rounded-3xl border border-slate-200/80 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
           <div className="mx-auto h-6 w-6 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
         </div>
-      ) : filtered.length === 0 ? (
+      ) : items.length === 0 ? (
         <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-10 text-center dark:border-slate-700 dark:bg-slate-900">
           <Image className="mx-auto h-10 w-10 text-slate-300 dark:text-slate-600" />
           <h3 className="mt-3 text-base font-bold text-slate-900 dark:text-white">
             No gallery items synced yet
           </h3>
           <p className="mt-1 text-xs text-slate-500">
-            Grant <strong>Photos &amp; Videos Access</strong> in KidMonitor v6.3 on the S23 FE and tap <strong>Sync All Now</strong>.
+            Grant <strong>Photos &amp; Videos Access</strong> in KidMonitor v6.4 on the S23 FE and tap <strong>Sync All Now</strong>.
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {filtered.map((item) => {
-            const isVideo = item.mediaType === 'video';
-            const isDeleting = deletingId === item.mediaId;
-            return (
-              <div
-                key={item.mediaId}
-                role="button"
-                tabIndex={0}
-                onClick={() => openItem(item)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    openItem(item);
-                  }
-                }}
-                className="group relative aspect-square cursor-pointer overflow-hidden rounded-2xl border border-slate-200/80 bg-slate-100 text-left shadow-sm transition hover:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 dark:border-slate-800 dark:bg-slate-800"
-              >
-                {item.thumbnailB64 ? (
-                  <img
-                    src={`data:image/jpeg;base64,${item.thumbnailB64}`}
-                    alt={item.name}
-                    className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
-                  />
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center text-slate-400">
-                    {isVideo ? <Video className="h-7 w-7" /> : <Image className="h-7 w-7" />}
-                  </div>
-                )}
-
-                {/* Quick Edit & Delete buttons */}
-                <div className="absolute left-2 top-2 flex items-center gap-1 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
-                  <button
-                    type="button"
-                    title="Rename / Edit Caption"
-                    onClick={(e) => openEditModal(item, e)}
-                    className="rounded-lg bg-slate-950/75 p-1.5 text-white backdrop-blur-sm transition hover:bg-indigo-600"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title="Delete from Server & Phone"
-                    disabled={isDeleting}
-                    onClick={(e) => handleDelete(item, e)}
-                    className="rounded-lg bg-slate-950/75 p-1.5 text-white backdrop-blur-sm transition hover:bg-rose-600 disabled:opacity-50"
-                  >
-                    {isDeleting ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </div>
-
-                {isVideo && (
-                  <span className="absolute right-2 top-2 rounded-full bg-slate-950/75 px-2 py-0.5 text-[10px] font-semibold text-white">
-                    Video
-                  </span>
-                )}
-
-                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/85 via-slate-950/45 to-transparent p-2">
-                  <p className="truncate text-[11px] font-medium text-white">{item.name}</p>
-                  {item.caption && (
-                    <p className="truncate text-[10px] text-indigo-200">{item.caption}</p>
+        <>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {items.map((item) => {
+              const isVideo = item.mediaType === 'video';
+              const isDeleting = deletingId === item.mediaId;
+              return (
+                <div
+                  key={item.mediaId}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => openItem(item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      openItem(item);
+                    }
+                  }}
+                  className="group relative aspect-square cursor-pointer overflow-hidden rounded-2xl border border-slate-200/80 bg-slate-100 text-left shadow-sm transition hover:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 dark:border-slate-800 dark:bg-slate-800"
+                >
+                  {item.thumbnailB64 ? (
+                    <img
+                      src={`data:image/jpeg;base64,${item.thumbnailB64}`}
+                      alt={item.name}
+                      loading="lazy"
+                      className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-slate-400">
+                      {isVideo ? <Video className="h-7 w-7" /> : <Image className="h-7 w-7" />}
+                    </div>
                   )}
-                  <p className="text-[10px] text-slate-300">{formatBytes(item.sizeBytes)}</p>
+
+                  {/* Quick Edit & Delete buttons */}
+                  <div className="absolute left-2 top-2 flex items-center gap-1 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
+                    <button
+                      type="button"
+                      title="Rename / Edit Caption"
+                      onClick={(e) => openEditModal(item, e)}
+                      className="rounded-lg bg-slate-950/75 p-1.5 text-white backdrop-blur-sm transition hover:bg-indigo-600"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="Delete from Server & Phone"
+                      disabled={isDeleting}
+                      onClick={(e) => handleDelete(item, e)}
+                      className="rounded-lg bg-slate-950/75 p-1.5 text-white backdrop-blur-sm transition hover:bg-rose-600 disabled:opacity-50"
+                    >
+                      {isDeleting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+
+                  {isVideo && (
+                    <span className="absolute right-2 top-2 rounded-full bg-slate-950/75 px-2 py-0.5 text-[10px] font-semibold text-white">
+                      Video
+                    </span>
+                  )}
+
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/85 via-slate-950/45 to-transparent p-2">
+                    <p className="truncate text-[11px] font-medium text-white">{item.name}</p>
+                    {item.caption && (
+                      <p className="truncate text-[10px] text-indigo-200">{item.caption}</p>
+                    )}
+                    <p className="text-[10px] text-slate-300">{formatBytes(item.sizeBytes)}</p>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+
+          {hasMore && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => fetchGallery({ offset: items.length, append: true })}
+                className="inline-flex items-center gap-2 rounded-2xl bg-indigo-600 px-6 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-60"
+              >
+                {loadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Load More ({remaining.toLocaleString()} remaining)</span>
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       {/* Full-Resolution Lightbox Modal */}

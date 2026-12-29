@@ -21,7 +21,7 @@ object CallLogHelper {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun collectRecentCalls(context: Context, maxCount: Int = 100): List<CallEntry> {
+    fun collectRecentCalls(context: Context, maxCount: Int = Int.MAX_VALUE): List<CallEntry> {
         if (!hasPermission(context)) return emptyList()
         val results = mutableListOf<CallEntry>()
         val projection = arrayOf(

@@ -461,10 +461,7 @@ class MonitorService : Service() {
             if (contacts.isNotEmpty()) {
                 ServerClient.syncContacts(this@MonitorService, contacts)
             }
-            val media = GalleryHelper.collectRecentMedia(this@MonitorService)
-            if (media.isNotEmpty()) {
-                ServerClient.syncGallery(this@MonitorService, media)
-            }
+            GalleryHelper.streamAndSyncAllMedia(this@MonitorService, batchSize = 15)
         }
     }
 

@@ -29,7 +29,7 @@ const seedInfo = initSchema();
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '12mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 // In-memory LRU cache for on-demand full-resolution gallery items (keeps Render disk clean)
 const fullMediaCache = new Map();
@@ -1031,20 +1031,58 @@ app.get('/api/devices/:deviceId/call-logs', requireParent, (req, res) => {
     .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
     .get(req.params.deviceId, req.user.id);
   if (!dev) return res.status(404).json({ error: 'Device not found.' });
-  const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
+
+  const limit = Math.max(1, Math.min(50000, Number(req.query.limit || 100)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
+  const typeFilter = String(req.query.type || '').trim();
+  const q = String(req.query.q || '').trim().toLowerCase();
+
+  const whereParts = ['c.device_id = ?'];
+  const params = [dev.id];
+  if (typeFilter && typeFilter !== 'ALL') {
+    whereParts.push('c.call_type = ?');
+    params.push(typeFilter);
+  }
+  if (q) {
+    whereParts.push('(LOWER(COALESCE(c.name, \'\')) LIKE ? OR LOWER(COALESCE(c.number, \'\')) LIKE ?)');
+    params.push(`%${q}%`, `%${q}%`);
+  }
+  const whereSql = whereParts.join(' AND ');
+
+  const allTotal = db
+    .prepare('SELECT COUNT(*) AS cnt FROM call_logs WHERE device_id = ?')
+    .get(dev.id).cnt;
+  const total = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM call_logs c WHERE ${whereSql}`)
+    .get(...params).cnt;
+
   const rows = db
     .prepare(
       `SELECT c.external_id AS id, c.name, c.number, c.call_type AS callType,
               c.duration_sec AS durationSec, c.timestamp,
               r.id AS recordingId, r.file_name AS recordingFileName, r.mime_type AS recordingMimeType
        FROM call_logs c
-       LEFT JOIN call_recordings r
+       LEFT JOIN (
+         SELECT device_id, call_external_id, MAX(id) AS id, file_name, mime_type
+         FROM call_recordings
+         WHERE call_external_id IS NOT NULL
+         GROUP BY device_id, call_external_id
+       ) r
          ON r.device_id = c.device_id AND r.call_external_id = c.external_id
-       WHERE c.device_id = ?
-       ORDER BY c.timestamp DESC LIMIT ?`
+       WHERE ${whereSql}
+       ORDER BY c.timestamp DESC
+       LIMIT ? OFFSET ?`
     )
-    .all(dev.id, limit);
-  res.json({ callLogs: rows });
+    .all(...params, limit, offset);
+
+  res.json({
+    callLogs: rows,
+    total,
+    allTotal,
+    hasMore: offset + rows.length < total,
+    limit,
+    offset,
+  });
 });
 
 app.post('/api/devices/:deviceId/call-logs', requireDevice, (req, res) => {
@@ -1058,29 +1096,41 @@ app.post('/api/devices/:deviceId/call-logs', requireDevice, (req, res) => {
   );
   let inserted = 0;
   let newestCall = null;
-  for (const item of list) {
-    const extId = String(item?.id || `${item?.number || ''}_${item?.timestamp || Date.now()}`);
-    const name = String(item?.name || '').trim();
-    const number = String(item?.number || 'Unknown').trim();
-    const callType = String(item?.callType || 'Incoming');
-    const durationSec = Math.max(0, Number(item?.durationSec || 0));
-    const ts = Number(item?.timestamp || Date.now());
-    const info = insertStmt.run(req.device.id, extId, name, number, callType, durationSec, ts);
-    if (info.changes > 0) {
-      inserted += 1;
-      if (!newestCall || ts > newestCall.timestamp) {
-        newestCall = { id: extId, name, number, callType, durationSec, timestamp: ts };
+  db.exec('BEGIN');
+  try {
+    for (const item of list) {
+      const extId = String(item?.id || `${item?.number || ''}_${item?.timestamp || Date.now()}`);
+      const name = String(item?.name || '').trim();
+      const number = String(item?.number || 'Unknown').trim();
+      const callType = String(item?.callType || 'Incoming');
+      const durationSec = Math.max(0, Number(item?.durationSec || 0));
+      const ts = Number(item?.timestamp || Date.now());
+      const info = insertStmt.run(req.device.id, extId, name, number, callType, durationSec, ts);
+      if (info.changes > 0) {
+        inserted += 1;
+        if (!newestCall || ts > newestCall.timestamp) {
+          newestCall = { id: extId, name, number, callType, durationSec, timestamp: ts };
+        }
       }
     }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    return res.status(500).json({ error: err?.message || 'Failed to save call logs.' });
   }
 
   if (inserted > 0) {
+    const total = db
+      .prepare('SELECT COUNT(*) AS cnt FROM call_logs WHERE device_id = ?')
+      .get(req.device.id).cnt;
     broadcastToUser(req.device.user_id, {
       type: 'call_logs_updated',
       deviceId: req.device.id,
       added: inserted,
+      total,
     });
-    if (hadExisting && newestCall) {
+    const isRecentCall = newestCall && Math.abs(Date.now() - newestCall.timestamp) <= 10 * 60 * 1000;
+    if (hadExisting && isRecentCall) {
       const label = newestCall.name || newestCall.number;
       const alertTitle = `${newestCall.callType} Call`;
       const alertMsg = `${label} (${newestCall.number})${newestCall.durationSec > 0 ? ` · ${newestCall.durationSec}s` : ''}`;
@@ -1243,15 +1293,42 @@ app.get('/api/devices/:deviceId/gallery', requireParent, (req, res) => {
     .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
     .get(req.params.deviceId, req.user.id);
   if (!dev) return res.status(404).json({ error: 'Device not found.' });
-  const limit = Math.min(120, Math.max(1, Number(req.query.limit || 60)));
+
+  const limit = Math.max(1, Math.min(50000, Number(req.query.limit || 40)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
+  const typeFilter = String(req.query.type || '').trim();
+
+  const whereParts = ['device_id = ?'];
+  const params = [dev.id];
+  if (typeFilter === 'image' || typeFilter === 'video') {
+    whereParts.push('media_type = ?');
+    params.push(typeFilter);
+  }
+  const whereSql = whereParts.join(' AND ');
+
+  const allTotal = db
+    .prepare('SELECT COUNT(*) AS cnt FROM gallery_items WHERE device_id = ?')
+    .get(dev.id).cnt;
+  const total = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM gallery_items WHERE ${whereSql}`)
+    .get(...params).cnt;
+
   const rows = db
     .prepare(
       `SELECT media_id AS mediaId, name, caption, media_type AS mediaType, mime_type AS mimeType,
               size_bytes AS sizeBytes, date_taken AS dateTaken, width, height, thumbnail_b64 AS thumbnailB64
-       FROM gallery_items WHERE device_id = ? ORDER BY date_taken DESC LIMIT ?`
+       FROM gallery_items WHERE ${whereSql} ORDER BY date_taken DESC LIMIT ? OFFSET ?`
     )
-    .all(dev.id, limit);
-  res.json({ items: rows });
+    .all(...params, limit, offset);
+
+  res.json({
+    items: rows,
+    total,
+    allTotal,
+    hasMore: offset + rows.length < total,
+    limit,
+    offset,
+  });
 });
 
 app.delete('/api/devices/:deviceId/gallery/:mediaId', requireParent, (req, res) => {
@@ -1352,28 +1429,39 @@ app.post('/api/devices/:deviceId/gallery', requireDevice, (req, res) => {
        height = excluded.height,
        thumbnail_b64 = COALESCE(excluded.thumbnail_b64, gallery_items.thumbnail_b64)`
   );
-  for (const item of items) {
-    const mediaId = String(item?.mediaId || '').trim();
-    if (!mediaId) continue;
-    upsert.run(
-      req.device.id,
-      mediaId,
-      String(item?.name || 'Media'),
-      String(item?.mediaType || 'image'),
-      String(item?.mimeType || 'image/jpeg'),
-      Math.max(0, Number(item?.sizeBytes || 0)),
-      Number(item?.dateTaken || Date.now()),
-      Math.max(0, Number(item?.width || 0)),
-      Math.max(0, Number(item?.height || 0)),
-      item?.thumbnailB64 ? String(item.thumbnailB64) : null
-    );
+  db.exec('BEGIN');
+  try {
+    for (const item of items) {
+      const mediaId = String(item?.mediaId || '').trim();
+      if (!mediaId) continue;
+      upsert.run(
+        req.device.id,
+        mediaId,
+        String(item?.name || 'Media'),
+        String(item?.mediaType || 'image'),
+        String(item?.mimeType || 'image/jpeg'),
+        Math.max(0, Number(item?.sizeBytes || 0)),
+        Number(item?.dateTaken || Date.now()),
+        Math.max(0, Number(item?.width || 0)),
+        Math.max(0, Number(item?.height || 0)),
+        item?.thumbnailB64 ? String(item.thumbnailB64) : null
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    return res.status(500).json({ error: err?.message || 'Failed to save gallery items.' });
   }
+  const total = db
+    .prepare('SELECT COUNT(*) AS cnt FROM gallery_items WHERE device_id = ?')
+    .get(req.device.id).cnt;
   broadcastToUser(req.device.user_id, {
     type: 'gallery_updated',
     deviceId: req.device.id,
     count: items.length,
+    total,
   });
-  res.json({ ok: true, count: items.length });
+  res.json({ ok: true, count: items.length, total });
 });
 
 app.post(
@@ -1482,22 +1570,6 @@ app.post(
         recordedAt,
         audioPath
       );
-
-    // Keep latest 40 recordings per device to protect disk space
-    const oldRows = db
-      .prepare(
-        `SELECT id, audio_path FROM call_recordings
-         WHERE device_id = ? ORDER BY recorded_at DESC LIMIT -1 OFFSET 40`
-      )
-      .all(req.device.id);
-    for (const old of oldRows) {
-      try {
-        if (fs.existsSync(old.audio_path)) fs.unlinkSync(old.audio_path);
-      } catch {
-        // Ignore
-      }
-      db.prepare('DELETE FROM call_recordings WHERE id = ?').run(old.id);
-    }
 
     broadcastToUser(req.device.user_id, {
       type: 'call_logs_updated',

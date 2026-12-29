@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.3"
+    private const val APP_VERSION = "6.4"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -673,25 +673,35 @@ object ServerClient {
             onComplete?.invoke(false)
             return
         }
-        val arr = JSONArray()
-        for (l in logs) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", l.id)
-                    put("name", l.name)
-                    put("number", l.number)
-                    put("callType", l.callType)
-                    put("durationSec", l.durationSec)
-                    put("timestamp", l.timestamp)
-                }
-            )
+        // Upload sequentially in chunks of 200 so full call history syncs with zero payload limits
+        val chunks = logs.chunked(200)
+        val path = "/api/devices/${DevicePrefs(context).deviceId}/call-logs"
+        var allOk = true
+
+        fun sendNext(index: Int) {
+            if (index >= chunks.size) {
+                onComplete?.invoke(allOk)
+                return
+            }
+            val arr = JSONArray()
+            for (l in chunks[index]) {
+                arr.put(
+                    JSONObject().apply {
+                        put("id", l.id)
+                        put("name", l.name)
+                        put("number", l.number)
+                        put("callType", l.callType)
+                        put("durationSec", l.durationSec)
+                        put("timestamp", l.timestamp)
+                    }
+                )
+            }
+            postAuthed(context, path, JSONObject().put("callLogs", arr)) { ok ->
+                if (!ok) allOk = false
+                sendNext(index + 1)
+            }
         }
-        postAuthed(
-            context,
-            "/api/devices/${DevicePrefs(context).deviceId}/call-logs",
-            JSONObject().put("callLogs", arr),
-            onComplete
-        )
+        sendNext(0)
     }
 
     fun syncSms(
@@ -756,6 +766,41 @@ object ServerClient {
                 remaining -= 1
                 if (remaining == 0) onComplete?.invoke(allOk)
             }
+        }
+    }
+
+    fun uploadCallRecordingBlocking(
+        context: Context,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        recordedAt: Long,
+        durationSec: Int,
+        phoneHint: String
+    ): Boolean {
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken
+        val base = prefs.serverUrl
+        if (!prefs.isPaired || token.isNullOrBlank() || base.isBlank()) return false
+        val req = Request.Builder()
+            .url("$base/api/devices/${prefs.deviceId}/call-recordings")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Device-Id", prefs.deviceId)
+            .addHeader("X-Device-Name", prefs.deviceName)
+            .addHeader("X-Device-Model", Build.MODEL)
+            .addHeader("X-Android-Version", Build.VERSION.RELEASE)
+            .addHeader("X-App-Version", APP_VERSION)
+            .addHeader("X-File-Name", fileName)
+            .addHeader("X-Recorded-At", recordedAt.toString())
+            .addHeader("X-Duration-Sec", durationSec.toString())
+            .addHeader("X-Phone-Hint", phoneHint)
+            .post(bytes.toRequestBody(mimeType.toMediaType()))
+            .build()
+
+        return try {
+            uploadClient.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -829,15 +874,16 @@ object ServerClient {
         postAuthed(context, "/api/devices/${DevicePrefs(context).deviceId}/snapshots", body, onComplete)
     }
 
-    fun syncGallery(
+    fun syncGalleryBatchBlocking(
         context: Context,
-        items: List<GalleryHelper.GalleryItem>,
-        onComplete: ((Boolean) -> Unit)? = null
-    ) {
-        if (items.isEmpty()) {
-            onComplete?.invoke(false)
-            return
-        }
+        items: List<GalleryHelper.GalleryItem>
+    ): Boolean {
+        if (items.isEmpty()) return false
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken
+        val base = prefs.serverUrl
+        if (!prefs.isPaired || token.isNullOrBlank() || base.isBlank()) return false
+
         val arr = JSONArray()
         for (item in items) {
             arr.put(
@@ -854,12 +900,65 @@ object ServerClient {
                 }
             )
         }
-        postAuthed(
-            context,
-            "/api/devices/${DevicePrefs(context).deviceId}/gallery",
-            JSONObject().put("items", arr),
-            onComplete
-        )
+        val body = JSONObject().put("items", arr)
+        val req = Request.Builder()
+            .url("$base/api/devices/${prefs.deviceId}/gallery")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Device-Id", prefs.deviceId)
+            .addHeader("X-Device-Name", prefs.deviceName)
+            .addHeader("X-Device-Model", Build.MODEL)
+            .addHeader("X-Android-Version", Build.VERSION.RELEASE)
+            .addHeader("X-App-Version", APP_VERSION)
+            .post(body.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        return try {
+            uploadClient.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun syncGallery(
+        context: Context,
+        items: List<GalleryHelper.GalleryItem>,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (items.isEmpty()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val chunks = items.chunked(15)
+        val path = "/api/devices/${DevicePrefs(context).deviceId}/gallery"
+        var allOk = true
+
+        fun sendNext(index: Int) {
+            if (index >= chunks.size) {
+                onComplete?.invoke(allOk)
+                return
+            }
+            val arr = JSONArray()
+            for (item in chunks[index]) {
+                arr.put(
+                    JSONObject().apply {
+                        put("mediaId", item.mediaId)
+                        put("name", item.name)
+                        put("mediaType", item.mediaType)
+                        put("mimeType", item.mimeType)
+                        put("sizeBytes", item.sizeBytes)
+                        put("dateTaken", item.dateTaken)
+                        put("width", item.width)
+                        put("height", item.height)
+                        if (item.thumbnailB64 != null) put("thumbnailB64", item.thumbnailB64)
+                    }
+                )
+            }
+            postAuthed(context, path, JSONObject().put("items", arr)) { ok ->
+                if (!ok) allOk = false
+                sendNext(index + 1)
+            }
+        }
+        sendNext(0)
     }
 
     fun pushMediaActionResult(action: String, mediaId: String, ok: Boolean, message: String) {

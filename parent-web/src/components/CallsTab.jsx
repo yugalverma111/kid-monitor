@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   PhoneIncoming,
   PhoneOutgoing,
@@ -11,9 +11,12 @@ import {
   Download,
   Volume2,
   Calendar,
+  Loader2,
 } from 'lucide-react';
 import { apiRequest, getApiBase, getToken } from '../api';
 import { formatTimestamp } from '../utils/formatters';
+
+const PAGE_SIZE = 100;
 
 function formatCallDuration(sec) {
   const s = Math.max(0, Math.round(sec || 0));
@@ -56,58 +59,89 @@ function getCallBadge(type) {
 
 export default function CallsTab({ device, lastEvent, refreshTick }) {
   const [logs, setLogs] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [allTotal, setAllTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('ALL');
   const [playingId, setPlayingId] = useState(null);
 
-  async function fetchLogs() {
-    if (!device?.id) return;
-    try {
-      const data = await apiRequest(`/api/devices/${encodeURIComponent(device.id)}/call-logs?limit=250`);
-      setLogs(data.callLogs || []);
-    } catch (err) {
-      setError(err?.message || 'Unable to load call logs.');
-    } finally {
-      setLoading(false);
-    }
-  }
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const fetchLogs = useCallback(
+    async ({ offset = 0, append = false } = {}) => {
+      if (!device?.id) return;
+      if (append) setLoadingMore(true);
+      try {
+        const params = new URLSearchParams({
+          limit: String(PAGE_SIZE),
+          offset: String(offset),
+        });
+        if (typeFilter !== 'ALL') params.set('type', typeFilter);
+        if (debouncedSearch) params.set('q', debouncedSearch);
+        const data = await apiRequest(
+          `/api/devices/${encodeURIComponent(device.id)}/call-logs?${params.toString()}`
+        );
+        const rows = data.callLogs || [];
+        setLogs((prev) => {
+          if (!append) return rows;
+          const seen = new Set(prev.map((c) => c.id));
+          return [...prev, ...rows.filter((c) => !seen.has(c.id))];
+        });
+        setTotal(Number(data.total ?? rows.length));
+        setAllTotal(Number(data.allTotal ?? data.total ?? rows.length));
+        setHasMore(Boolean(data.hasMore));
+      } catch (err) {
+        setError(err?.message || 'Unable to load call logs.');
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [device?.id, typeFilter, debouncedSearch]
+  );
 
   useEffect(() => {
     setLoading(true);
     setError('');
-    fetchLogs();
-  }, [device?.id, refreshTick]);
+    fetchLogs({ offset: 0, append: false });
+  }, [fetchLogs, refreshTick]);
 
   useEffect(() => {
     if (!lastEvent || lastEvent.deviceId !== device?.id) return;
     if (lastEvent.type === 'call_log_added' && lastEvent.call) {
-      setLogs((prev) => {
-        if (prev.some((c) => c.id === lastEvent.call.id)) return prev;
-        return [lastEvent.call, ...prev];
-      });
+      setAllTotal((t) => t + 1);
+      if (typeFilter === 'ALL' && !debouncedSearch) {
+        setLogs((prev) => {
+          if (prev.some((c) => c.id === lastEvent.call.id)) return prev;
+          setTotal((t) => t + 1);
+          return [lastEvent.call, ...prev];
+        });
+      }
     } else if (lastEvent.type === 'call_logs_updated') {
-      fetchLogs();
+      if (Number.isFinite(lastEvent.total)) {
+        setAllTotal(Number(lastEvent.total));
+      }
+      // Refresh first page softly so newly synced history & recordings appear cleanly
+      if (logs.length <= PAGE_SIZE || lastEvent.recordingAdded) {
+        fetchLogs({ offset: 0, append: false });
+      }
     }
-  }, [lastEvent, device?.id]);
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return logs.filter((c) => {
-      if (typeFilter !== 'ALL' && c.callType !== typeFilter) return false;
-      if (!q) return true;
-      return (
-        (c.name || '').toLowerCase().includes(q) ||
-        (c.number || '').toLowerCase().includes(q)
-      );
-    });
-  }, [logs, search, typeFilter]);
+  }, [lastEvent, device?.id, typeFilter, debouncedSearch, logs.length, fetchLogs]);
 
   function getRecordingUrl(recId) {
     const token = getToken();
     return `${getApiBase()}/api/devices/${encodeURIComponent(device.id)}/call-recordings/${encodeURIComponent(recId)}/audio?token=${encodeURIComponent(token)}`;
   }
+
+  const remaining = Math.max(0, total - logs.length);
 
   return (
     <div className="space-y-4">
@@ -135,11 +169,17 @@ export default function CallsTab({ device, lastEvent, refreshTick }) {
                     : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
                 }`}
               >
-                {t === 'ALL' ? `All (${logs.length})` : t}
+                {t === 'ALL' ? `All (${allTotal.toLocaleString()})` : t}
               </button>
             ))}
           </div>
         </div>
+        {!loading && (
+          <p className="mt-2.5 text-xs text-slate-400">
+            Showing <strong className="text-slate-600 dark:text-slate-300">{logs.length.toLocaleString()}</strong> of{' '}
+            <strong className="text-slate-600 dark:text-slate-300">{total.toLocaleString()}</strong> calls
+          </p>
+        )}
       </div>
 
       {error && (
@@ -152,20 +192,20 @@ export default function CallsTab({ device, lastEvent, refreshTick }) {
         <div className="rounded-3xl border border-slate-200/80 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
           <div className="mx-auto h-6 w-6 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
         </div>
-      ) : filtered.length === 0 ? (
+      ) : logs.length === 0 ? (
         <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-10 text-center dark:border-slate-700 dark:bg-slate-900">
           <Phone className="mx-auto h-10 w-10 text-slate-300 dark:text-slate-600" />
           <h3 className="mt-3 text-base font-bold text-slate-900 dark:text-white">
-            No call logs yet
+            No call logs found
           </h3>
           <p className="mt-1 text-xs text-slate-500">
-            Grant <strong>Call Logs</strong> &amp; <strong>Phone State</strong> permissions in KidMonitor v6.1 on the S23 FE and click <strong>Refresh</strong>.
+            Grant <strong>Call Logs</strong> &amp; <strong>Phone State</strong> permissions in KidMonitor v6.4 on the S23 FE and click <strong>Refresh</strong>.
           </p>
         </div>
       ) : (
         <div className="overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-soft dark:border-slate-800 dark:bg-slate-900">
-          <div className="max-h-[580px] divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
-            {filtered.map((call) => {
+          <div className="max-h-[620px] divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+            {logs.map((call) => {
               const { icon: Icon, cls } = getCallBadge(call.callType);
               const hasRec = Boolean(call.recordingId);
               const recUrl = hasRec ? getRecordingUrl(call.recordingId) : '';
@@ -232,6 +272,20 @@ export default function CallsTab({ device, lastEvent, refreshTick }) {
               );
             })}
           </div>
+
+          {hasMore && (
+            <div className="border-t border-slate-100 bg-slate-50/60 p-3 text-center dark:border-slate-800 dark:bg-slate-900/60">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => fetchLogs({ offset: logs.length, append: true })}
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-60"
+              >
+                {loadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Load More ({remaining.toLocaleString()} remaining)</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
