@@ -10,6 +10,7 @@ import {
   db,
   DB_PATH,
   RECORDINGS_DIR,
+  CLIPS_DIR,
   initSchema,
   hashPassword,
   verifyPassword,
@@ -17,6 +18,7 @@ import {
   getControlsForDevice,
   getGeofencesForDevice,
   getSnapshotConfigForDevice,
+  getVideoClipConfigForDevice,
   safeJsonParse,
 } from './db.js';
 
@@ -296,12 +298,39 @@ wss.on('connection', (ws, req) => {
           deviceId: dev.id,
           action: msg.action,
           facing: msg.facing || 'back',
-          intervalSec: msg.intervalSec || null,
+          fps: msg.fps ? Number(msg.fps) : null,
+          durationSec: msg.durationSec ? Number(msg.durationSec) : null,
+          intervalSec: msg.intervalSec ? Number(msg.intervalSec) : null,
           mediaId: msg.mediaId || null,
           mediaType: msg.mediaType || null,
           newName: msg.newName || null,
           timestamp: Date.now(),
         };
+        const devSet = deviceSockets.get(dev.id);
+        const hasOpenDevice =
+          devSet && [...devSet].some((sock) => sock.readyState === WebSocket.OPEN);
+        if (
+          !hasOpenDevice &&
+          (msg.action === 'start_camera' ||
+            msg.action === 'start_audio' ||
+            msg.action === 'start_screen' ||
+            msg.action === 'record_clip_now')
+        ) {
+          sendJson(ws, {
+            type: 'stream_error',
+            deviceId: dev.id,
+            action: msg.action,
+            message: 'Phone WebSocket is offline — open KidMonitor on the S23 FE to reconnect.',
+          });
+          sendJson(ws, {
+            type: 'live_status',
+            deviceId: dev.id,
+            state: 'error',
+            mode: null,
+            message: 'Phone WebSocket is offline — open KidMonitor on the S23 FE to reconnect.',
+          });
+          return;
+        }
         broadcastToDevice(dev.id, payload);
       } else if (msg.type === 'webrtc_answer' || msg.type === 'ice_candidate') {
         broadcastToDevice(dev.id, { ...msg, from: 'parent', deviceId: dev.id });
@@ -355,6 +384,8 @@ wss.on('connection', (ws, req) => {
       if (!msg) return;
       if (
         msg.type === 'live_status' ||
+        msg.type === 'stream_starting' ||
+        msg.type === 'stream_error' ||
         msg.type === 'webrtc_offer' ||
         msg.type === 'ice_candidate' ||
         msg.type === 'media_action_result'
@@ -1706,6 +1737,218 @@ app.delete('/api/devices/:deviceId/snapshots', requireParent, (req, res) => {
     .get(req.params.deviceId, req.user.id);
   if (!dev) return res.status(404).json({ error: 'Device not found.' });
   db.prepare('DELETE FROM snapshots WHERE device_id = ?').run(dev.id);
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// v6.7: Timer-Based Auto Camera Video Clips
+// ---------------------------------------------------------------------------
+app.get('/api/devices/:deviceId/video-clips', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 40)));
+  const rows = db
+    .prepare(
+      `SELECT id, camera, duration_sec AS durationSec, mime_type AS mimeType,
+              size_bytes AS sizeBytes, timestamp
+       FROM video_clips WHERE device_id = ? ORDER BY timestamp DESC LIMIT ?`
+    )
+    .all(dev.id, limit);
+  res.json({ clips: rows, config: getVideoClipConfigForDevice(dev.id) });
+});
+
+app.post(
+  '/api/devices/:deviceId/video-clips',
+  requireDevice,
+  express.raw({ type: '*/*', limit: '28mb' }),
+  (req, res) => {
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
+    if (buf.length === 0) return res.status(400).json({ error: 'Empty video clip.' });
+
+    const camera = req.headers['x-camera'] === 'front' ? 'front' : 'back';
+    const durationSec = Math.max(1, Math.min(120, Number(req.headers['x-duration-sec'] || 10)));
+    const mimeType = String(req.headers['content-type'] || 'video/mp4');
+    const timestamp = Number(req.headers['x-timestamp'] || Date.now());
+
+    const diskName = `${req.device.id}_${timestamp}_${camera}.mp4`;
+    const clipPath = path.join(CLIPS_DIR, diskName);
+    fs.writeFileSync(clipPath, buf);
+
+    const result = db
+      .prepare(
+        `INSERT INTO video_clips (device_id, camera, duration_sec, mime_type, size_bytes, clip_path, timestamp)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(req.device.id, camera, durationSec, mimeType, buf.length, clipPath, timestamp);
+
+    // Keep latest 40 clips per device to protect Render ephemeral disk
+    const oldRows = db
+      .prepare(
+        `SELECT id, clip_path FROM video_clips
+         WHERE device_id = ? ORDER BY timestamp DESC LIMIT -1 OFFSET 40`
+      )
+      .all(req.device.id);
+    for (const old of oldRows) {
+      try {
+        if (fs.existsSync(old.clip_path)) fs.unlinkSync(old.clip_path);
+      } catch {
+        // Ignore
+      }
+      db.prepare('DELETE FROM video_clips WHERE id = ?').run(old.id);
+    }
+
+    const clip = {
+      id: Number(result.lastInsertRowid),
+      camera,
+      durationSec,
+      mimeType,
+      sizeBytes: buf.length,
+      timestamp,
+    };
+    broadcastToUser(req.device.user_id, {
+      type: 'video_clip_added',
+      deviceId: req.device.id,
+      clip,
+    });
+    res.status(201).json({ ok: true, clip });
+  }
+);
+
+app.get('/api/devices/:deviceId/video-clips/:clipId/stream', (req, res) => {
+  const token = extractBearerToken(req) || req.query.token;
+  const user = getUserByToken(token);
+  if (!user) return res.status(401).json({ error: 'Unauthorized.' });
+  const row = db
+    .prepare(
+      `SELECT v.clip_path, v.mime_type, v.camera, v.timestamp
+       FROM video_clips v
+       JOIN devices d ON d.id = v.device_id
+       WHERE v.id = ? AND v.device_id = ? AND d.user_id = ?`
+    )
+    .get(Number(req.params.clipId), req.params.deviceId, user.id);
+  if (!row || !fs.existsSync(row.clip_path)) {
+    return res.status(404).json({ error: 'Video clip not found.' });
+  }
+
+  const stat = fs.statSync(row.clip_path);
+  const fileSize = stat.size;
+  const range = req.headers.range;
+  const contentType = row.mime_type || 'video/mp4';
+  const fileName = `clip_${row.camera}_${row.timestamp}.mp4`;
+
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
+
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Content-Length': chunkSize,
+    });
+    fs.createReadStream(row.clip_path, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, { 'Content-Length': fileSize });
+    fs.createReadStream(row.clip_path).pipe(res);
+  }
+});
+
+app.put('/api/devices/:deviceId/video-clips/config', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id, user_id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const enabled = Boolean(req.body?.enabled);
+  const camera = req.body?.camera === 'front' ? 'front' : 'back';
+  const durationSec = Math.max(5, Math.min(60, Math.round(Number(req.body?.durationSec || 10))));
+  const intervalSec = Math.max(30, Math.min(3600, Math.round(Number(req.body?.intervalSec || 300))));
+  const now = Date.now();
+
+  db.prepare(
+    `INSERT INTO video_clip_config (device_id, enabled, camera, duration_sec, interval_sec, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(device_id) DO UPDATE SET
+       enabled = excluded.enabled,
+       camera = excluded.camera,
+       duration_sec = excluded.duration_sec,
+       interval_sec = excluded.interval_sec,
+       updated_at = excluded.updated_at`
+  ).run(dev.id, enabled ? 1 : 0, camera, durationSec, intervalSec, now);
+
+  const config = { enabled, camera, durationSec, intervalSec, updatedAt: now };
+  broadcastToDevice(dev.id, {
+    type: 'command',
+    deviceId: dev.id,
+    action: enabled ? 'start_auto_clip' : 'stop_auto_clip',
+    facing: camera,
+    durationSec,
+    intervalSec,
+    timestamp: now,
+  });
+  res.json({ ok: true, config });
+});
+
+app.post('/api/devices/:deviceId/video-clips/record-now', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const camera = req.body?.camera === 'front' ? 'front' : 'back';
+  const durationSec = Math.max(5, Math.min(60, Math.round(Number(req.body?.durationSec || 10))));
+  broadcastToDevice(dev.id, {
+    type: 'command',
+    deviceId: dev.id,
+    action: 'record_clip_now',
+    facing: camera,
+    durationSec,
+    timestamp: Date.now(),
+  });
+  res.json({ ok: true });
+});
+
+app.delete('/api/devices/:deviceId/video-clips/:clipId', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const row = db
+    .prepare('SELECT clip_path FROM video_clips WHERE id = ? AND device_id = ?')
+    .get(Number(req.params.clipId), dev.id);
+  if (row?.clip_path) {
+    try {
+      if (fs.existsSync(row.clip_path)) fs.unlinkSync(row.clip_path);
+    } catch {
+      // Ignore
+    }
+  }
+  db.prepare('DELETE FROM video_clips WHERE id = ? AND device_id = ?').run(
+    Number(req.params.clipId),
+    dev.id
+  );
+  res.json({ ok: true });
+});
+
+app.delete('/api/devices/:deviceId/video-clips', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const rows = db
+    .prepare('SELECT clip_path FROM video_clips WHERE device_id = ?')
+    .all(dev.id);
+  for (const r of rows) {
+    try {
+      if (fs.existsSync(r.clip_path)) fs.unlinkSync(r.clip_path);
+    } catch {
+      // Ignore
+    }
+  }
+  db.prepare('DELETE FROM video_clips WHERE device_id = ?').run(dev.id);
   res.json({ ok: true });
 });
 

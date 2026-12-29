@@ -11,6 +11,8 @@ import {
   Maximize2,
   Radio,
   AlertCircle,
+  Circle,
+  Download,
 } from 'lucide-react';
 
 const RTC_CONFIG = {
@@ -34,6 +36,25 @@ const RTC_CONFIG = {
   ],
 };
 
+function pickRecorderMime(isAudioOnly) {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = isAudioOnly
+    ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+    : [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+        'video/mp4',
+      ];
+  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+function formatRecTime(sec) {
+  const m = String(Math.floor(sec / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
 export default function LiveMonitorTab({
   device,
   subscribeWs,
@@ -46,15 +67,29 @@ export default function LiveMonitorTab({
   const pcRef = useRef(null);
   const pendingIceRef = useRef([]);
   const remoteDescSetRef = useRef(false);
+  const recorderRef = useRef(null);
+  const recChunksRef = useRef([]);
+  const recTimerRef = useRef(null);
+  const activeModeRef = useRef(null);
 
   const [connState, setConnState] = useState('idle');
   const [activeMode, setActiveMode] = useState(null);
   const [facing, setFacing] = useState('back');
+  const [cameraFps, setCameraFps] = useState(30);
   const [ringing, setRinging] = useState(false);
   const [statusMessage, setStatusMessage] = useState('Ready for live WebRTC streaming.');
   const [errorDetail, setErrorDetail] = useState('');
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
+
+  // Parent-side browser MediaRecorder state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [lastSavedClip, setLastSavedClip] = useState('');
+
+  useEffect(() => {
+    activeModeRef.current = activeMode;
+  }, [activeMode]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -67,7 +102,87 @@ export default function LiveMonitorTab({
     }
   }, [muted, volume]);
 
+  function stopBrowserRecording() {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    const rec = recorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    setIsRecording(false);
+  }
+
+  function startBrowserRecording() {
+    if (isRecording) {
+      stopBrowserRecording();
+      return;
+    }
+    const mode = activeModeRef.current;
+    const stream =
+      mode === 'audio' ? audioRef.current?.srcObject : videoRef.current?.srcObject;
+    if (!stream || typeof MediaRecorder === 'undefined') {
+      setErrorDetail('No active live MediaStream available to record.');
+      return;
+    }
+
+    const isAudioOnly = mode === 'audio';
+    const mimeType = pickRecorderMime(isAudioOnly);
+    recChunksRef.current = [];
+
+    try {
+      const rec = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      recorderRef.current = rec;
+
+      rec.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          recChunksRef.current.push(e.data);
+        }
+      };
+
+      rec.onstop = () => {
+        const finalType = rec.mimeType || mimeType || (isAudioOnly ? 'audio/webm' : 'video/webm');
+        const ext = finalType.includes('mp4') ? 'mp4' : 'webm';
+        const blob = new Blob(recChunksRef.current, { type: finalType });
+        recChunksRef.current = [];
+        recorderRef.current = null;
+        if (blob.size > 0) {
+          const url = URL.createObjectURL(blob);
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const fileName = `KidMonitor_${mode || 'stream'}_${stamp}.${ext}`;
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+          setLastSavedClip(`Saved ${fileName}`);
+        }
+      };
+
+      rec.start(1000);
+      setIsRecording(true);
+      setRecSeconds(0);
+      setLastSavedClip('');
+      recTimerRef.current = setInterval(() => {
+        setRecSeconds((s) => s + 1);
+      }, 1000);
+    } catch (err) {
+      setErrorDetail(`Recording failed: ${err?.message || 'unsupported stream format'}`);
+      setIsRecording(false);
+    }
+  }
+
   function cleanupPeer() {
+    stopBrowserRecording();
     remoteDescSetRef.current = false;
     pendingIceRef.current = [];
     if (pcRef.current) {
@@ -90,6 +205,22 @@ export default function LiveMonitorTab({
 
     return subscribeWs((evt) => {
       if (!evt || evt.deviceId !== device.id) return;
+
+      if (evt.type === 'stream_starting') {
+        setErrorDetail('');
+        setConnState('connecting');
+        if (evt.mode) setActiveMode(evt.mode);
+        if (evt.message) setStatusMessage(evt.message);
+        return;
+      }
+
+      if (evt.type === 'stream_error') {
+        const msg = evt.message || 'Failed to start stream on phone.';
+        setConnState('error');
+        setStatusMessage(msg);
+        setErrorDetail(msg);
+        return;
+      }
 
       if (evt.type === 'live_status') {
         if (evt.state) setConnState(evt.state);
@@ -149,11 +280,13 @@ export default function LiveMonitorTab({
               setConnState('live');
               setErrorDetail('');
             } else if (pc.connectionState === 'failed') {
+              stopBrowserRecording();
               const msg = 'WebRTC connection failed even via TURN relay. Try restarting the stream.';
               setConnState('error');
               setStatusMessage(msg);
               setErrorDetail(msg);
             } else if (pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+              stopBrowserRecording();
               setConnState('idle');
               setActiveMode(null);
             }
@@ -206,6 +339,7 @@ export default function LiveMonitorTab({
     }
     if (action.startsWith('start_')) {
       setErrorDetail('');
+      setLastSavedClip('');
       setConnState('connecting');
       setStatusMessage('Sending command over WebSocket…');
     }
@@ -240,6 +374,13 @@ export default function LiveMonitorTab({
         </div>
       )}
 
+      {lastSavedClip && (
+        <div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
+          <Download className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <span>{lastSavedClip}</span>
+        </div>
+      )}
+
       <div className="overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-soft dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
           <div className="flex items-center gap-2.5">
@@ -249,14 +390,43 @@ export default function LiveMonitorTab({
               <span className={`h-1.5 w-1.5 rounded-full ${connState === 'live' ? 'animate-pulse bg-rose-500' : connState === 'connecting' ? 'animate-pulse bg-amber-500' : connState === 'error' ? 'bg-rose-500' : 'bg-slate-400'}`} />
               {connState.charAt(0).toUpperCase() + connState.slice(1)}
             </span>
+            {isRecording && (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-2.5 py-0.5 font-mono text-[11px] font-bold text-white">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+                REC {formatRecTime(recSeconds)}
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {connState === 'live' && activeMode && (
+              <button
+                type="button"
+                onClick={startBrowserRecording}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold text-white transition ${
+                  isRecording
+                    ? 'bg-slate-800 hover:bg-slate-900 dark:bg-slate-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {isRecording ? (
+                  <>
+                    <Square className="h-3 w-3 fill-current" />
+                    <span>Stop &amp; Save</span>
+                  </>
+                ) : (
+                  <>
+                    <Circle className="h-3 w-3 fill-current" />
+                    <span>Start Recording</span>
+                  </>
+                )}
+              </button>
+            )}
             {activeMode && (
               <button
                 type="button"
                 onClick={() => sendCommand('stop_stream')}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-200"
               >
                 <Square className="h-3 w-3 fill-current" />
                 <span>Stop Stream</span>
@@ -326,19 +496,48 @@ export default function LiveMonitorTab({
             <span className="text-xs text-slate-500">{muted ? 'Muted' : `${Math.round(volume * 100)}%`}</span>
           </div>
           <span className="text-[11px] text-slate-400">
-            480x854 screen (20fps) · 640x480 cam (24fps) · STUN + TURN
+            720p screen (30fps) · 720p cam ({cameraFps}fps) · STUN + TURN
           </span>
         </div>
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <button type="button" onClick={() => sendCommand('start_camera', { facing })} className="flex flex-col items-start gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 text-left shadow-sm hover:border-indigo-400 dark:border-slate-800 dark:bg-slate-900">
-          <div className="rounded-xl bg-indigo-50 p-2.5 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400"><Camera className="h-5 w-5" /></div>
-          <div>
-            <p className="text-sm font-bold text-slate-900 dark:text-white">Live Camera</p>
-            <p className="text-xs text-slate-500">Stream {facing} lens</p>
-          </div>
-        </button>
+        <div className="flex flex-col justify-between gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+          <button
+            type="button"
+            onClick={() => sendCommand('start_camera', { facing, fps: cameraFps })}
+            className="flex flex-col items-start gap-2 text-left"
+          >
+            <div className="flex w-full items-center justify-between">
+              <div className="rounded-xl bg-indigo-50 p-2.5 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400">
+                <Camera className="h-5 w-5" />
+              </div>
+              <div
+                className="flex rounded-full bg-slate-100 p-0.5 text-[10px] font-bold dark:bg-slate-800"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {[30, 60].map((fps) => (
+                  <button
+                    key={fps}
+                    type="button"
+                    onClick={() => setCameraFps(fps)}
+                    className={`rounded-full px-2 py-0.5 transition ${
+                      cameraFps === fps
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {fps}fps
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <p className="text-sm font-bold text-slate-900 dark:text-white">Live Camera</p>
+              <p className="text-xs text-slate-500">720p · {facing} lens · {cameraFps}fps</p>
+            </div>
+          </button>
+        </div>
 
         <button type="button" onClick={() => sendCommand('switch_camera')} disabled={activeMode !== 'camera'} className="flex flex-col items-start gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 text-left shadow-sm hover:border-indigo-400 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900">
           <div className="rounded-xl bg-violet-50 p-2.5 text-violet-600 dark:bg-violet-500/15 dark:text-violet-400"><RefreshCw className="h-5 w-5" /></div>
@@ -360,7 +559,7 @@ export default function LiveMonitorTab({
           <div className="rounded-xl bg-sky-50 p-2.5 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400"><MonitorSmartphone className="h-5 w-5" /></div>
           <div>
             <p className="text-sm font-bold text-slate-900 dark:text-white">Screen Mirroring</p>
-            <p className="text-xs text-slate-500">480x854 @ 20fps</p>
+            <p className="text-xs text-slate-500">720p @ 30fps</p>
           </div>
         </button>
       </div>

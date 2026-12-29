@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 export const RECORDINGS_DIR = path.join(DATA_DIR, 'recordings');
+export const CLIPS_DIR = path.join(DATA_DIR, 'clips');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
+fs.mkdirSync(CLIPS_DIR, { recursive: true });
 
 export const DB_PATH = path.join(DATA_DIR, 'kidmonitor.db');
 export const db = new DatabaseSync(DB_PATH);
@@ -242,6 +244,29 @@ export function initSchema() {
       updated_at INTEGER NOT NULL,
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
+
+    -- v6.7: Timer-Based Auto Camera Video Clips
+    CREATE TABLE IF NOT EXISTS video_clips (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_id TEXT NOT NULL,
+      camera TEXT NOT NULL DEFAULT 'back',
+      duration_sec INTEGER NOT NULL DEFAULT 10,
+      mime_type TEXT NOT NULL DEFAULT 'video/mp4',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      clip_path TEXT NOT NULL,
+      timestamp INTEGER NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS video_clip_config (
+      device_id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      camera TEXT NOT NULL DEFAULT 'back',
+      duration_sec INTEGER NOT NULL DEFAULT 10,
+      interval_sec INTEGER NOT NULL DEFAULT 300,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
   `);
 
   // Safe migration for existing DBs missing gallery_items.caption
@@ -260,6 +285,7 @@ export function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_gallery_dev_ts ON gallery_items(device_id, date_taken DESC);
     CREATE INDEX IF NOT EXISTS idx_recordings_dev_ts ON call_recordings(device_id, recorded_at DESC);
     CREATE INDEX IF NOT EXISTS idx_snapshots_dev_ts ON snapshots(device_id, timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_video_clips_dev_ts ON video_clips(device_id, timestamp DESC);
   `);
 
   const existingCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
@@ -344,6 +370,20 @@ export function getSnapshotConfigForDevice(deviceId) {
     enabled: Boolean(row.enabled),
     camera: row.camera || 'front',
     intervalSec: Number(row.interval_sec || 60),
+    updatedAt: row.updated_at,
+  };
+}
+
+export function getVideoClipConfigForDevice(deviceId) {
+  const row = db.prepare('SELECT * FROM video_clip_config WHERE device_id = ?').get(deviceId);
+  if (!row) {
+    return { enabled: false, camera: 'back', durationSec: 10, intervalSec: 300, updatedAt: 0 };
+  }
+  return {
+    enabled: Boolean(row.enabled),
+    camera: row.camera || 'back',
+    durationSec: Number(row.duration_sec || 10),
+    intervalSec: Number(row.interval_sec || 300),
     updatedAt: row.updated_at,
   };
 }

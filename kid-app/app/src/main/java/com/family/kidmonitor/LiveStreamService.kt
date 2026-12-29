@@ -45,10 +45,42 @@ class LiveStreamService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var snapshotJob: Job? = null
     private var autoSnapshotActive: Boolean = false
+    private var clipJob: Job? = null
+    private var autoClipActive: Boolean = false
 
     private val wsListener = object : ServerClient.WsEventListener {
-        override fun onCommand(action: String, facing: String) {
-            serviceScope.launch { handleCommand(action, facing) }
+        override fun onCommand(action: String, facing: String, fps: Int) {
+            serviceScope.launch {
+                try {
+                    handleCommand(action, facing, fps)
+                } catch (t: Throwable) {
+                    val errMsg = "Command '$action' failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
+                    Log.e(TAG, errMsg, t)
+                    ServerClient.pushStreamAck("stream_error", action, null, errMsg)
+                    pushStatus("error", null, null, errMsg)
+                }
+            }
+        }
+
+        override fun onVideoClipCommand(enabled: Boolean, facing: String, durationSec: Int, intervalSec: Int) {
+            clipJob?.cancel()
+            clipJob = null
+            autoClipActive = enabled
+            if (enabled) {
+                val safeIntervalMs = intervalSec.coerceAtLeast(30) * 1000L
+                clipJob = serviceScope.launch {
+                    while (isActive && autoClipActive && prefs.isPaired) {
+                        triggerVideoClipRecording(facing, durationSec)
+                        delay(safeIntervalMs)
+                    }
+                }
+            }
+        }
+
+        override fun onRecordClipNow(facing: String, durationSec: Int) {
+            serviceScope.launch {
+                triggerVideoClipRecording(facing, durationSec)
+            }
         }
 
         override fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {
@@ -187,6 +219,9 @@ class LiveStreamService : Service() {
         autoSnapshotActive = false
         snapshotJob?.cancel()
         snapshotJob = null
+        autoClipActive = false
+        clipJob?.cancel()
+        clipJob = null
         ServerClient.removeWsListener(wsListener)
         ringAlarmHelper.stop()
         webRtcManager?.release()
@@ -206,7 +241,53 @@ class LiveStreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun handleCommand(action: String, facing: String) {
+    private fun triggerVideoClipRecording(facing: String, durationSec: Int) {
+        if (webRtcManager?.isCameraActive() == true) {
+            pushStatus("idle", null, null, "Skipped video clip because Live Camera is active.")
+            return
+        }
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            pushStatus("error", null, null, "Camera permission not granted on S23 FE.")
+            return
+        }
+        acquireStreamWakeLock()
+        var includeAudio = hasPermission(Manifest.permission.RECORD_AUDIO)
+        var fgsResult = startAsForegroundResult(
+            activeMode = "camera",
+            statusText = "KidMonitor — Recording ${durationSec}s clip…",
+            includeMicWithCamera = includeAudio
+        )
+        if (!fgsResult.first && includeAudio) {
+            includeAudio = false
+            fgsResult = startAsForegroundResult(
+                activeMode = "camera",
+                statusText = "KidMonitor — Recording ${durationSec}s clip (video only)…",
+                includeMicWithCamera = false
+            )
+        }
+        if (!fgsResult.first) {
+            releaseStreamWakeLock()
+            pushStatus(
+                "error",
+                null,
+                null,
+                "Cannot record video clip in background (${fgsResult.second})."
+            )
+            return
+        }
+        VideoClipRecorder.recordClip(
+            context = this,
+            facing = facing,
+            durationSec = durationSec,
+            includeAudio = includeAudio
+        ) { ok, msg ->
+            releaseStreamWakeLock()
+            startAsForeground(null, "KidMonitor — Connected to server")
+            pushStatus(if (ok) "idle" else "error", null, null, msg)
+        }
+    }
+
+    private fun handleCommand(action: String, facing: String, fps: Int = 30) {
         when (action) {
             "sync_now" -> {
                 MonitorService.syncNow(this)
@@ -224,8 +305,13 @@ class LiveStreamService : Service() {
                 )
             }
             "start_camera" -> {
+                ServerClient.pushStreamAck("stream_starting", action, "camera", "Phone received camera command — starting…")
+                pushStatus("connecting", "camera", facing, "Phone received camera command — starting…")
+
                 if (!hasPermission(Manifest.permission.CAMERA)) {
-                    pushStatus("error", null, null, "Camera permission not granted on S23 FE.")
+                    val msg = "Camera permission not granted on S23 FE."
+                    ServerClient.pushStreamAck("stream_error", action, "camera", msg)
+                    pushStatus("error", null, null, msg)
                     return
                 }
                 acquireStreamWakeLock()
@@ -249,45 +335,44 @@ class LiveStreamService : Service() {
 
                 if (!fgsResult.first) {
                     releaseStreamWakeLock()
-                    pushStatus(
-                        "error",
-                        null,
-                        null,
-                        "Android 16 blocked background Camera start (${fgsResult.second}). Open KidMonitor on the S23 FE and try again."
-                    )
+                    val msg = "Android 16 blocked background Camera start (${fgsResult.second}). Open KidMonitor on the S23 FE and try again."
+                    ServerClient.pushStreamAck("stream_error", action, "camera", msg)
+                    pushStatus("error", null, null, msg)
                     return
                 }
-                webRtcManager?.startCamera(facing = facing, includeAudio = includeAudio)
+                webRtcManager?.startCamera(facing = facing, includeAudio = includeAudio, requestedFps = fps)
             }
             "switch_camera" -> webRtcManager?.switchCamera()
             "start_audio" -> {
+                ServerClient.pushStreamAck("stream_starting", action, "audio", "Phone received audio command — starting…")
+                pushStatus("connecting", "audio", null, "Phone received audio command — starting…")
+
                 if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                    pushStatus("error", null, null, "Microphone permission not granted on S23 FE.")
+                    val msg = "Microphone permission not granted on S23 FE."
+                    ServerClient.pushStreamAck("stream_error", action, "audio", msg)
+                    pushStatus("error", null, null, msg)
                     return
                 }
                 acquireStreamWakeLock()
                 val fgsResult = startAsForegroundResult("audio", "Streaming live audio…")
                 if (!fgsResult.first) {
                     releaseStreamWakeLock()
-                    pushStatus(
-                        "error",
-                        null,
-                        null,
-                        "Android 16 blocked background Microphone start (${fgsResult.second}). Open KidMonitor on the S23 FE and try again."
-                    )
+                    val msg = "Android 16 blocked background Microphone start (${fgsResult.second}). Open KidMonitor on the S23 FE and try again."
+                    ServerClient.pushStreamAck("stream_error", action, "audio", msg)
+                    pushStatus("error", null, null, msg)
                     return
                 }
                 webRtcManager?.startAudioOnly()
             }
             "start_screen" -> {
+                ServerClient.pushStreamAck("stream_starting", action, "screen", "Phone received screen command — starting…")
+                pushStatus("connecting", "screen", null, "Phone received screen command — starting…")
+
                 val token = MediaProjectionHolder.peekCopy()
                 if (token == null) {
-                    pushStatus(
-                        "error",
-                        null,
-                        null,
-                        "Screen sharing not authorized — open KidMonitor on the S23 FE and tap 'Authorize Screen Mirroring'."
-                    )
+                    val msg = "Screen sharing not authorized — open KidMonitor on the S23 FE and tap 'Authorize Screen Mirroring'."
+                    ServerClient.pushStreamAck("stream_error", action, "screen", msg)
+                    pushStatus("error", null, null, msg)
                     return
                 }
                 acquireStreamWakeLock()
@@ -295,12 +380,9 @@ class LiveStreamService : Service() {
                 if (!fgsResult.first) {
                     MediaProjectionHolder.clear()
                     releaseStreamWakeLock()
-                    pushStatus(
-                        "error",
-                        null,
-                        null,
-                        "Screen sharing permission required — open KidMonitor on S23 FE and tap 'Authorize Screen Mirroring'."
-                    )
+                    val msg = "Screen sharing permission required (${fgsResult.second}) — open KidMonitor on S23 FE and tap 'Authorize Screen Mirroring'."
+                    ServerClient.pushStreamAck("stream_error", action, "screen", msg)
+                    pushStatus("error", null, null, msg)
                     return
                 }
                 webRtcManager?.startScreenMirror(token)
@@ -404,8 +486,8 @@ class LiveStreamService : Service() {
             return try {
                 startForeground(NOTIFICATION_ID, notification, fgsType)
                 true to "ok"
-            } catch (e: SecurityException) {
-                Log.e(TAG, "startForeground($activeMode) SecurityException: ${e.message}")
+            } catch (e: Exception) {
+                Log.e(TAG, "startForeground($activeMode) ${e.javaClass.simpleName}: ${e.message}")
                 try {
                     startForeground(
                         NOTIFICATION_ID,
@@ -414,7 +496,7 @@ class LiveStreamService : Service() {
                     )
                 } catch (_: Exception) {
                 }
-                false to (e.message ?: "SecurityException")
+                false to "${e.javaClass.simpleName}: ${e.message ?: "blocked"}"
             }
         } else {
             startForeground(NOTIFICATION_ID, notification)

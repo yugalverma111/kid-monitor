@@ -28,12 +28,13 @@ import org.webrtc.VideoTrack
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Clean, isolated WebRTC manager tuned for 4G/5G + TURN relay on Samsung Galaxy S23 FE:
- * - Every stream mode (Camera, One-Way Audio, Screen Mirroring) starts with a fresh
- *   PeerConnection, Video/AudioSource, Video/AudioTrack, and Capturer, and disposes
- *   everything cleanly on stop() so Camera & Mic work reliably every single time.
- * - Camera: 640x480 @ 24 fps, bitrate capped 200kbps–700kbps.
- * - Screen Mirroring: 480x854 @ 20 fps, bitrate capped 200kbps–750kbps.
+ * Reliable, high-definition WebRTC manager tuned for Samsung Galaxy S23 FE (4G/5G + TURN):
+ * - Keeps PeerConnectionFactory & EglBase lazily initialized ONCE (disposed only in release())
+ *   to avoid native WebRTC deadlocks/crashes when restarting streams or switching modes.
+ * - Creates and disposes fresh PeerConnection, Capturer, Video/AudioSource & Track per stream.
+ * - Camera: 1280x720 (720p) @ 30 or 60 fps (auto-falls back cleanly if sensor lacks 60fps),
+ *   bitrate 500kbps–2.5Mbps.
+ * - Screen Mirroring: 720x1280 (720p portrait) @ 30 fps, bitrate 500kbps–3.0Mbps.
  */
 class WebRtcManager(
     private val context: Context,
@@ -63,10 +64,15 @@ class WebRtcManager(
     private var currentFacing: String = "back"
 
     @Volatile
+    private var activeFps: Int = CAMERA_DEFAULT_FPS
+
+    @Volatile
     private var isFactoryInitialized = false
 
     @Volatile
     private var isStopping = false
+
+    fun isCameraActive(): Boolean = currentMode == "camera"
 
     private fun ensureFactory() {
         if (!isFactoryInitialized) {
@@ -77,48 +83,53 @@ class WebRtcManager(
             isFactoryInitialized = true
         }
 
-        val egl = EglBase.create()
-        eglBase = egl
-
-        val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
-        val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
-
-        factory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(encoderFactory)
-            .setVideoDecoderFactory(decoderFactory)
-            .createPeerConnectionFactory()
+        if (eglBase == null) {
+            eglBase = EglBase.create()
+        }
+        if (factory == null) {
+            val egl = eglBase!!
+            val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
+            val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
+            factory = PeerConnectionFactory.builder()
+                .setVideoEncoderFactory(encoderFactory)
+                .setVideoDecoderFactory(decoderFactory)
+                .createPeerConnectionFactory()
+        }
     }
 
     @Synchronized
-    fun startCamera(facing: String = "back", includeAudio: Boolean = false) {
+    fun startCamera(facing: String = "back", includeAudio: Boolean = false, requestedFps: Int = CAMERA_DEFAULT_FPS) {
         stop()
         currentMode = "camera"
         currentFacing = if (facing.equals("front", ignoreCase = true)) "front" else "back"
-        onStatusChange(
-            "connecting",
-            "camera",
-            currentFacing,
-            "Opening $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${CAMERA_FPS}fps)…"
-        )
+        val wantFps = if (requestedFps >= 50) 60 else 30
 
         try {
             ensureFactory()
             createPeerConnection()
 
-            val capturer = createCameraCapturer(currentFacing)
+            val (capturer, chosenFps) = createCameraCapturerWithFps(currentFacing, wantFps)
                 ?: throw IllegalStateException("No $currentFacing camera available on this device.")
             videoCapturer = capturer
+            activeFps = chosenFps
+
+            onStatusChange(
+                "connecting",
+                "camera",
+                currentFacing,
+                "Opening $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${activeFps}fps)…"
+            )
 
             val eglContext = eglBase!!.eglBaseContext
             surfaceTextureHelper = SurfaceTextureHelper.create("KidCamThread", eglContext)
             videoSource = factory!!.createVideoSource(false)
             capturer.initialize(surfaceTextureHelper, context, videoSource!!.capturerObserver)
-            capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
+            capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, activeFps)
 
-            videoTrack = factory!!.createVideoTrack("kid_video_track", videoSource)
+            videoTrack = factory!!.createVideoTrack("kid_video_track_${System.currentTimeMillis()}", videoSource)
             videoTrack?.setEnabled(true)
             currentVideoSender = peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
-            applyVideoBitrateCap(currentVideoSender, CAMERA_MAX_BITRATE_BPS, CAMERA_FPS)
+            applyVideoBitrateCap(currentVideoSender, CAMERA_MAX_BITRATE_BPS, activeFps)
 
             var audioWarning = ""
             if (includeAudio) {
@@ -130,7 +141,7 @@ class WebRtcManager(
                 }
             }
 
-            createAndSendOffer("camera", audioWarning, CAMERA_MAX_BITRATE_BPS, CAMERA_FPS)
+            createAndSendOffer("camera", audioWarning, CAMERA_MAX_BITRATE_BPS, activeFps)
         } catch (se: SecurityException) {
             Log.e(TAG, "Camera SecurityException", se)
             stop()
@@ -140,14 +151,14 @@ class WebRtcManager(
                 null,
                 "Camera blocked by Android while-in-use restriction (${se.message}). Open KidMonitor on phone and try again."
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "startCamera failed", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startCamera failed", t)
             stop()
             onStatusChange(
                 "error",
                 null,
                 null,
-                "Camera failed to start: ${e.message ?: e.javaClass.simpleName}"
+                "Camera failed to start: ${t.message ?: t.javaClass.simpleName}"
             )
         }
     }
@@ -161,7 +172,12 @@ class WebRtcManager(
         capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
             override fun onCameraSwitchDone(isFront: Boolean) {
                 currentFacing = if (isFront) "front" else "back"
-                onStatusChange("live", "camera", currentFacing, "Streaming $currentFacing camera")
+                onStatusChange(
+                    "live",
+                    "camera",
+                    currentFacing,
+                    "Streaming $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${activeFps}fps)"
+                )
             }
 
             override fun onCameraSwitchError(err: String?) {
@@ -190,14 +206,14 @@ class WebRtcManager(
                 null,
                 "Microphone blocked by Android while-in-use restriction (${se.message}). Open KidMonitor on phone and try again."
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "startAudioOnly failed", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startAudioOnly failed", t)
             stop()
             onStatusChange(
                 "error",
                 null,
                 null,
-                "Microphone failed to start: ${e.message ?: e.javaClass.simpleName}"
+                "Microphone failed to start: ${t.message ?: t.javaClass.simpleName}"
             )
         }
     }
@@ -217,11 +233,13 @@ class WebRtcManager(
             return
         }
 
+        val (screenW, screenH) = computeScreenSize()
+        activeFps = SCREEN_FPS
         onStatusChange(
             "connecting",
             "screen",
             null,
-            "Starting screen mirroring (${SCREEN_WIDTH}x${SCREEN_HEIGHT} @ ${SCREEN_FPS}fps)…"
+            "Starting screen mirroring (${screenW}x${screenH} @ ${SCREEN_FPS}fps)…"
         )
 
         try {
@@ -253,9 +271,9 @@ class WebRtcManager(
             surfaceTextureHelper = SurfaceTextureHelper.create("KidScreenThread", eglContext)
             videoSource = factory!!.createVideoSource(true)
             capturer.initialize(surfaceTextureHelper, context, videoSource!!.capturerObserver)
-            capturer.startCapture(SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_FPS)
+            capturer.startCapture(screenW, screenH, SCREEN_FPS)
 
-            videoTrack = factory!!.createVideoTrack("kid_screen_track", videoSource)
+            videoTrack = factory!!.createVideoTrack("kid_screen_track_${System.currentTimeMillis()}", videoSource)
             videoTrack?.setEnabled(true)
             currentVideoSender = peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
             applyVideoBitrateCap(currentVideoSender, SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
@@ -271,17 +289,30 @@ class WebRtcManager(
                 null,
                 "Screen sharing permission required — open KidMonitor on S23 FE and tap 'Authorize Screen Mirroring'."
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "startScreenMirror failed", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startScreenMirror failed", t)
             MediaProjectionHolder.clear()
             stop()
             onStatusChange(
                 "error",
                 null,
                 null,
-                "Screen sharing failed: ${e.message ?: e.javaClass.simpleName}"
+                "Screen sharing failed: ${t.message ?: t.javaClass.simpleName}"
             )
         }
+    }
+
+    private fun computeScreenSize(): Pair<Int, Int> {
+        val dm = context.resources.displayMetrics
+        val rawW = dm.widthPixels.coerceAtLeast(1)
+        val rawH = dm.heightPixels.coerceAtLeast(1)
+        val maxLongSide = 1280f
+        val maxCurrent = maxOf(rawW, rawH).toFloat()
+        val scale = if (maxCurrent > maxLongSide) maxLongSide / maxCurrent else 1f
+        // Ensure even dimensions for H.264/VP8 hardware encoders
+        val w = ((rawW * scale).toInt() / 2) * 2
+        val h = ((rawH * scale).toInt() / 2) * 2
+        return w.coerceAtLeast(480) to h.coerceAtLeast(480)
     }
 
     fun handleAnswer(sdp: String) {
@@ -298,7 +329,7 @@ class WebRtcManager(
                     applyVideoBitrateCap(
                         currentVideoSender,
                         if (isScreen) SCREEN_MAX_BITRATE_BPS else CAMERA_MAX_BITRATE_BPS,
-                        if (isScreen) SCREEN_FPS else CAMERA_FPS
+                        if (isScreen) SCREEN_FPS else activeFps
                     )
                 }
             }
@@ -384,18 +415,6 @@ class WebRtcManager(
             } catch (_: Exception) {
             }
             peerConnection = null
-
-            try {
-                factory?.dispose()
-            } catch (_: Exception) {
-            }
-            factory = null
-
-            try {
-                eglBase?.release()
-            } catch (_: Exception) {
-            }
-            eglBase = null
         } finally {
             isStopping = false
         }
@@ -404,6 +423,17 @@ class WebRtcManager(
     @Synchronized
     fun release() {
         stop()
+        try {
+            factory?.dispose()
+        } catch (_: Exception) {
+        }
+        factory = null
+
+        try {
+            eglBase?.release()
+        } catch (_: Exception) {
+        }
+        eglBase = null
     }
 
     private fun applyVideoBitrateCap(sender: RtpSender?, maxBitrateBps: Int, maxFps: Int) {
@@ -424,7 +454,7 @@ class WebRtcManager(
 
     private fun attachAudioTrack() {
         audioSource = factory!!.createAudioSource(MediaConstraints())
-        audioTrack = factory!!.createAudioTrack("kid_audio_track", audioSource)
+        audioTrack = factory!!.createAudioTrack("kid_audio_track_${System.currentTimeMillis()}", audioSource)
         audioTrack?.setEnabled(true)
         peerConnection?.addTrack(audioTrack, listOf("kid_stream"))
     }
@@ -482,9 +512,12 @@ class WebRtcManager(
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         val mode = currentMode
                         val label = when (mode) {
-                            "camera" -> "Streaming $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${CAMERA_FPS}fps)"
+                            "camera" -> "Streaming $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${activeFps}fps)"
                             "audio" -> "Streaming live audio"
-                            "screen" -> "Mirroring screen (${SCREEN_WIDTH}x${SCREEN_HEIGHT} @ ${SCREEN_FPS}fps)"
+                            "screen" -> {
+                                val (sw, sh) = computeScreenSize()
+                                "Mirroring screen (${sw}x${sh} @ ${SCREEN_FPS}fps)"
+                            }
                             else -> "Connected"
                         }
                         onStatusChange("live", mode, if (mode == "camera") currentFacing else null, label)
@@ -523,7 +556,7 @@ class WebRtcManager(
         mode: String,
         extraSuffix: String = "",
         maxBitrateBps: Int = CAMERA_MAX_BITRATE_BPS,
-        maxFps: Int = CAMERA_FPS
+        maxFps: Int = activeFps
     ) {
         val pc = peerConnection ?: return
         val constraints = MediaConstraints().apply {
@@ -550,6 +583,7 @@ class WebRtcManager(
                     put("sdp", desc.description)
                     put("mode", mode)
                     put("facing", currentFacing)
+                    put("fps", maxFps)
                     put("note", extraSuffix)
                     put("timestamp", System.currentTimeMillis())
                 }
@@ -570,7 +604,10 @@ class WebRtcManager(
         }, constraints)
     }
 
-    private fun createCameraCapturer(facing: String): CameraVideoCapturer? {
+    private fun createCameraCapturerWithFps(
+        facing: String,
+        desiredFps: Int
+    ): Pair<CameraVideoCapturer, Int>? {
         val wantFront = facing.equals("front", ignoreCase = true)
 
         try {
@@ -580,7 +617,17 @@ class WebRtcManager(
                     if (wantFront) c2.isFrontFacing(it) else c2.isBackFacing(it)
                 } ?: c2.deviceNames.firstOrNull()
                 if (preferred != null) {
-                    c2.createCapturer(preferred, null)?.let { return it }
+                    val formats = try {
+                        c2.getSupportedFormats(preferred).orEmpty()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    val supports60 = formats.any { f ->
+                        f.width >= CAMERA_WIDTH && f.height >= CAMERA_HEIGHT &&
+                            f.framerate.max >= 58000
+                    }
+                    val chosenFps = if (desiredFps >= 50 && supports60) 60 else 30
+                    c2.createCapturer(preferred, null)?.let { return it to chosenFps }
                 }
             }
         } catch (e: Exception) {
@@ -592,7 +639,7 @@ class WebRtcManager(
             val preferred = c1.deviceNames.firstOrNull {
                 if (wantFront) c1.isFrontFacing(it) else c1.isBackFacing(it)
             } ?: c1.deviceNames.firstOrNull()
-            preferred?.let { c1.createCapturer(it, null) }
+            preferred?.let { c1.createCapturer(it, null) to 30 }
         } catch (e: Exception) {
             Log.w(TAG, "Camera1Enumerator failed: ${e.message}")
             null
@@ -601,14 +648,12 @@ class WebRtcManager(
 
     companion object {
         private const val TAG = "KidWebRtcManager"
-        private const val CAMERA_WIDTH = 640
-        private const val CAMERA_HEIGHT = 480
-        private const val CAMERA_FPS = 24
-        private const val SCREEN_WIDTH = 480
-        private const val SCREEN_HEIGHT = 854
-        private const val SCREEN_FPS = 20
-        private const val MIN_VIDEO_BITRATE_BPS = 200_000
-        private const val CAMERA_MAX_BITRATE_BPS = 700_000
-        private const val SCREEN_MAX_BITRATE_BPS = 750_000
+        private const val CAMERA_WIDTH = 1280
+        private const val CAMERA_HEIGHT = 720
+        private const val CAMERA_DEFAULT_FPS = 30
+        private const val SCREEN_FPS = 30
+        private const val MIN_VIDEO_BITRATE_BPS = 500_000
+        private const val CAMERA_MAX_BITRATE_BPS = 2_500_000
+        private const val SCREEN_MAX_BITRATE_BPS = 3_000_000
     }
 }

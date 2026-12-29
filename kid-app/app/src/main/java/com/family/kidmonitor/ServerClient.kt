@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.6"
+    private const val APP_VERSION = "6.7"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -48,8 +48,10 @@ object ServerClient {
     interface WsEventListener {
         fun onControlsUpdated(controls: DeviceControls) {}
         fun onGeofencesUpdated(geofences: List<GeofenceManager.GeofenceZone>) {}
-        fun onCommand(action: String, facing: String) {}
+        fun onCommand(action: String, facing: String, fps: Int = 30) {}
         fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {}
+        fun onVideoClipCommand(enabled: Boolean, facing: String, durationSec: Int, intervalSec: Int) {}
+        fun onRecordClipNow(facing: String, durationSec: Int) {}
         fun onFetchMedia(mediaId: String, mediaType: String) {}
         fun onDeleteMedia(mediaId: String, mediaType: String) {}
         fun onRenameMedia(mediaId: String, mediaType: String, newName: String) {}
@@ -237,10 +239,25 @@ object ServerClient {
                     "stop_auto_snapshot" -> {
                         listeners.forEach { it.onAutoSnapshotCommand(false, "front", 60) }
                     }
+                    "start_auto_clip" -> {
+                        val facing = json.optString("facing", "back")
+                        val durationSec = json.optInt("durationSec", 10).coerceIn(5, 60)
+                        val intervalSec = json.optInt("intervalSec", 300).coerceAtLeast(30)
+                        listeners.forEach { it.onVideoClipCommand(true, facing, durationSec, intervalSec) }
+                    }
+                    "stop_auto_clip" -> {
+                        listeners.forEach { it.onVideoClipCommand(false, "back", 10, 300) }
+                    }
+                    "record_clip_now" -> {
+                        val facing = json.optString("facing", "back")
+                        val durationSec = json.optInt("durationSec", 10).coerceIn(5, 60)
+                        listeners.forEach { it.onRecordClipNow(facing, durationSec) }
+                    }
                     else -> {
                         val facing = json.optString("facing", "back")
+                        val fps = json.optInt("fps", 30).let { if (it >= 50) 60 else 30 }
                         if (action.isNotBlank()) {
-                            listeners.forEach { it.onCommand(action, facing) }
+                            listeners.forEach { it.onCommand(action, facing, fps) }
                         }
                     }
                 }
@@ -971,6 +988,49 @@ object ServerClient {
             put("timestamp", System.currentTimeMillis())
         }
         sendWsJson(wsPayload)
+    }
+
+    fun pushStreamAck(type: String, action: String, mode: String?, message: String) {
+        val wsPayload = JSONObject().apply {
+            put("type", type)
+            put("action", action)
+            put("mode", mode ?: JSONObject.NULL)
+            put("message", message)
+            put("timestamp", System.currentTimeMillis())
+        }
+        sendWsJson(wsPayload)
+    }
+
+    fun uploadVideoClipBlocking(
+        context: Context,
+        camera: String,
+        durationSec: Int,
+        bytes: ByteArray,
+        timestamp: Long
+    ): Boolean {
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken
+        val base = prefs.serverUrl
+        if (!prefs.isPaired || token.isNullOrBlank() || base.isBlank()) return false
+        val req = Request.Builder()
+            .url("$base/api/devices/${prefs.deviceId}/video-clips")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Device-Id", prefs.deviceId)
+            .addHeader("X-Device-Name", prefs.deviceName)
+            .addHeader("X-Device-Model", Build.MODEL)
+            .addHeader("X-Android-Version", Build.VERSION.RELEASE)
+            .addHeader("X-App-Version", APP_VERSION)
+            .addHeader("X-Camera", camera)
+            .addHeader("X-Duration-Sec", durationSec.toString())
+            .addHeader("X-Timestamp", timestamp.toString())
+            .post(bytes.toRequestBody("video/mp4".toMediaType()))
+            .build()
+
+        return try {
+            uploadClient.newCall(req).execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun uploadFullMedia(
