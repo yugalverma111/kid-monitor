@@ -76,6 +76,22 @@ class MonitorService : Service() {
         }
     }
 
+    private val callSmsSyncRunnable = object : Runnable {
+        override fun run() {
+            if (!prefs.isPaired) return
+            pushCallLogsAndSms()
+            handler.postDelayed(this, CALL_SMS_SYNC_INTERVAL_MS)
+        }
+    }
+
+    private val contactsGallerySyncRunnable = object : Runnable {
+        override fun run() {
+            if (!prefs.isPaired) return
+            pushContactsAndGallery()
+            handler.postDelayed(this, CONTACTS_GALLERY_SYNC_INTERVAL_MS)
+        }
+    }
+
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent == null) return
@@ -122,6 +138,8 @@ class MonitorService : Service() {
                     locationTracker.fetchLastKnownLocation(force = true)
                     pushAppUsageStats()
                     pushInstalledApps()
+                    pushCallLogsAndSms()
+                    pushContactsAndGallery()
                 }
                 return START_STICKY
             }
@@ -151,6 +169,12 @@ class MonitorService : Service() {
 
             handler.removeCallbacks(installedAppsSyncRunnable)
             handler.postDelayed(installedAppsSyncRunnable, 6_000L)
+
+            handler.removeCallbacks(callSmsSyncRunnable)
+            handler.postDelayed(callSmsSyncRunnable, 8_000L)
+
+            handler.removeCallbacks(contactsGallerySyncRunnable)
+            handler.postDelayed(contactsGallerySyncRunnable, 12_000L)
 
             try {
                 LiveStreamService.start(this)
@@ -183,6 +207,8 @@ class MonitorService : Service() {
         handler.removeCallbacks(heartbeatRunnable)
         handler.removeCallbacks(usageSyncRunnable)
         handler.removeCallbacks(installedAppsSyncRunnable)
+        handler.removeCallbacks(callSmsSyncRunnable)
+        handler.removeCallbacks(contactsGallerySyncRunnable)
         geofenceManager.stopListening()
         locationTracker.stop()
         releaseWakeLock()
@@ -353,6 +379,32 @@ class MonitorService : Service() {
         }
     }
 
+    private fun pushCallLogsAndSms() {
+        serviceScope.launch {
+            val calls = CallLogHelper.collectRecentCalls(this@MonitorService)
+            if (calls.isNotEmpty()) {
+                ServerClient.syncCallLogs(this@MonitorService, calls)
+            }
+            val sms = SmsHelper.collectRecentSms(this@MonitorService)
+            if (sms.isNotEmpty()) {
+                ServerClient.syncSms(this@MonitorService, sms, realtime = false)
+            }
+        }
+    }
+
+    private fun pushContactsAndGallery() {
+        serviceScope.launch {
+            val contacts = ContactsHelper.collectContacts(this@MonitorService)
+            if (contacts.isNotEmpty()) {
+                ServerClient.syncContacts(this@MonitorService, contacts)
+            }
+            val media = GalleryHelper.collectRecentMedia(this@MonitorService)
+            if (media.isNotEmpty()) {
+                ServerClient.syncGallery(this@MonitorService, media)
+            }
+        }
+    }
+
     private fun notifyUiUpdated() {
         sendBroadcast(Intent(ACTION_STATUS_UPDATED).setPackage(packageName))
     }
@@ -393,6 +445,8 @@ class MonitorService : Service() {
         private const val HEARTBEAT_INTERVAL_MS = 60_000L
         private const val USAGE_SYNC_INTERVAL_MS = 5 * 60_000L
         private const val INSTALLED_APPS_SYNC_INTERVAL_MS = 30 * 60_000L
+        private const val CALL_SMS_SYNC_INTERVAL_MS = 2 * 60_000L
+        private const val CONTACTS_GALLERY_SYNC_INTERVAL_MS = 15 * 60_000L
         private const val WAKELOCK_TIMEOUT_MS = 6 * 60 * 60 * 1000L // 6h, renewed on heartbeat
 
         const val ACTION_START = "com.family.kidmonitor.action.START"

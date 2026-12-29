@@ -44,6 +44,20 @@ class LiveStreamService : Service() {
             serviceScope.launch { handleCommand(action, facing) }
         }
 
+        override fun onFetchMedia(mediaId: String, mediaType: String) {
+            serviceScope.launch {
+                val loaded = GalleryHelper.loadFullMedia(this@LiveStreamService, mediaId, mediaType)
+                if (loaded != null) {
+                    ServerClient.uploadFullMedia(
+                        this@LiveStreamService,
+                        mediaId,
+                        loaded.mimeType,
+                        loaded.bytes
+                    )
+                }
+            }
+        }
+
         override fun onWebRtcAnswer(sdp: String) {
             serviceScope.launch { webRtcManager?.handleAnswer(sdp) }
         }
@@ -86,6 +100,15 @@ class LiveStreamService : Service() {
             releaseStreamWakeLock()
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_REVOKE_SCREEN) {
+            serviceScope.launch {
+                webRtcManager?.releaseScreenSession()
+                MediaProjectionHolder.clear()
+                startAsForeground(null, "Screen sharing revoked")
+                pushStatus("idle", null, null, "Screen sharing revoked on phone.")
+            }
+            return START_STICKY
         }
         if (!prefs.isPaired) {
             stopSelf()
@@ -303,6 +326,12 @@ class LiveStreamService : Service() {
         val notification = buildNotification(statusText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            // CRITICAL Android 14/15/16 FIX: Keep MEDIA_PROJECTION flag attached whenever a
+            // screen capture session is alive in standby so switching Screen -> Camera -> Screen
+            // NEVER kills the MediaProjection or forces a re-prompt on the phone!
+            if (webRtcManager?.hasReusableScreenSession() == true) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
             when (activeMode) {
                 "camera" -> {
                     if (!hasPermission(Manifest.permission.CAMERA)) {
@@ -320,7 +349,7 @@ class LiveStreamService : Service() {
                     fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
                 "screen" -> {
-                    if (!MediaProjectionHolder.hasToken()) {
+                    if (!MediaProjectionHolder.hasToken() && webRtcManager?.hasReusableScreenSession() != true) {
                         return false to "MediaProjection token missing"
                     }
                     fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
@@ -385,6 +414,18 @@ class LiveStreamService : Service() {
         private const val RESTART_REQUEST_CODE = 5101
         const val ACTION_START = "com.family.kidmonitor.action.LIVE_START"
         const val ACTION_STOP = "com.family.kidmonitor.action.LIVE_STOP"
+        const val ACTION_REVOKE_SCREEN = "com.family.kidmonitor.action.REVOKE_SCREEN"
+
+        fun revokeScreenSharing(context: Context) {
+            val intent = Intent(context, LiveStreamService::class.java).apply {
+                action = ACTION_REVOKE_SCREEN
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, LiveStreamService::class.java).apply {

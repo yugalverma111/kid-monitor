@@ -59,6 +59,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnCameraPerm: Button
     private lateinit var btnMicPerm: Button
     private lateinit var btnScreenPerm: Button
+    private lateinit var btnRevokeScreen: Button
+    private lateinit var btnCallLogPerm: Button
+    private lateinit var btnSmsPerm: Button
+    private lateinit var btnContactsPerm: Button
+    private lateinit var btnGalleryPerm: Button
     private lateinit var btnBatteryOpt: Button
 
     private val notifPermissionLauncher = registerForActivityResult(
@@ -123,6 +128,15 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Screen mirroring authorization cancelled.", Toast.LENGTH_SHORT).show()
         }
         updatePermissionButtons()
+    }
+
+    private val multiPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        updatePermissionButtons()
+        if (prefs.isPaired) {
+            MonitorService.syncNow(this)
+        }
     }
 
     private val statusUpdateReceiver = object : BroadcastReceiver() {
@@ -197,6 +211,11 @@ class MainActivity : AppCompatActivity() {
         btnCameraPerm = findViewById(R.id.btnCameraPerm)
         btnMicPerm = findViewById(R.id.btnMicPerm)
         btnScreenPerm = findViewById(R.id.btnScreenPerm)
+        btnRevokeScreen = findViewById(R.id.btnRevokeScreen)
+        btnCallLogPerm = findViewById(R.id.btnCallLogPerm)
+        btnSmsPerm = findViewById(R.id.btnSmsPerm)
+        btnContactsPerm = findViewById(R.id.btnContactsPerm)
+        btnGalleryPerm = findViewById(R.id.btnGalleryPerm)
         btnBatteryOpt = findViewById(R.id.btnBatteryOpt)
     }
 
@@ -296,6 +315,43 @@ class MainActivity : AppCompatActivity() {
             val mpm = getSystemService(MediaProjectionManager::class.java)
             if (mpm != null) {
                 screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+            }
+        }
+
+        btnRevokeScreen.setOnClickListener {
+            LiveStreamService.revokeScreenSharing(this)
+            MediaProjectionHolder.clear()
+            Toast.makeText(this, "Screen sharing revoked.", Toast.LENGTH_SHORT).show()
+            updatePermissionButtons()
+        }
+
+        btnCallLogPerm.setOnClickListener {
+            if (!CallLogHelper.hasPermission(this)) {
+                multiPermLauncher.launch(arrayOf(Manifest.permission.READ_CALL_LOG))
+            }
+        }
+
+        btnSmsPerm.setOnClickListener {
+            if (!SmsHelper.hasPermission(this)) {
+                multiPermLauncher.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS))
+            }
+        }
+
+        btnContactsPerm.setOnClickListener {
+            if (!ContactsHelper.hasPermission(this)) {
+                multiPermLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
+            }
+        }
+
+        btnGalleryPerm.setOnClickListener {
+            if (!GalleryHelper.hasPermission(this)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    multiPermLauncher.launch(
+                        arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+                    )
+                } else {
+                    multiPermLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE))
+                }
             }
         }
 
@@ -439,6 +495,10 @@ class MainActivity : AppCompatActivity() {
         setButtonStatus(btnCameraPerm, hasRuntimePermission(Manifest.permission.CAMERA), "Camera Permission Granted", getString(R.string.btn_camera_perm))
         setButtonStatus(btnMicPerm, hasRuntimePermission(Manifest.permission.RECORD_AUDIO), "Microphone Permission Granted", getString(R.string.btn_mic_perm))
         setButtonStatus(btnScreenPerm, MediaProjectionHolder.hasToken(), "Screen Mirroring Authorized", getString(R.string.btn_screen_perm))
+        setButtonStatus(btnCallLogPerm, CallLogHelper.hasPermission(this), "Call Logs Allowed", getString(R.string.btn_call_log_perm))
+        setButtonStatus(btnSmsPerm, SmsHelper.hasPermission(this), "SMS Access Allowed", getString(R.string.btn_sms_perm))
+        setButtonStatus(btnContactsPerm, ContactsHelper.hasPermission(this), "Contacts Allowed", getString(R.string.btn_contacts_perm))
+        setButtonStatus(btnGalleryPerm, GalleryHelper.hasPermission(this), "Photos & Videos Allowed", getString(R.string.btn_gallery_perm))
         setButtonStatus(btnBatteryOpt, isIgnoringBatteryOptimizations(), getString(R.string.btn_battery_opt_done), getString(R.string.btn_battery_opt))
     }
 

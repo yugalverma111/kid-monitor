@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "5.5"
+    private const val APP_VERSION = "6.0"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -49,6 +49,7 @@ object ServerClient {
         fun onControlsUpdated(controls: DeviceControls) {}
         fun onGeofencesUpdated(geofences: List<GeofenceManager.GeofenceZone>) {}
         fun onCommand(action: String, facing: String) {}
+        fun onFetchMedia(mediaId: String, mediaType: String) {}
         fun onWebRtcAnswer(sdp: String) {}
         fun onIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {}
         fun onUnpaired() {}
@@ -191,9 +192,17 @@ object ServerClient {
             }
             "command" -> {
                 val action = json.optString("action")
-                val facing = json.optString("facing", "back")
-                if (action.isNotBlank()) {
-                    listeners.forEach { it.onCommand(action, facing) }
+                if (action == "fetch_media") {
+                    val mediaId = json.optString("mediaId")
+                    val mediaType = json.optString("mediaType", "image")
+                    if (mediaId.isNotBlank()) {
+                        listeners.forEach { it.onFetchMedia(mediaId, mediaType) }
+                    }
+                } else {
+                    val facing = json.optString("facing", "back")
+                    if (action.isNotBlank()) {
+                        listeners.forEach { it.onCommand(action, facing) }
+                    }
                 }
             }
             "webrtc_answer" -> {
@@ -557,6 +566,165 @@ object ServerClient {
                     null
                 } ?: return
                 onResult(parseGeofences(arr))
+            }
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // v6.0: Call Logs, SMS, Contacts & Remote Gallery Sync
+    // -----------------------------------------------------------------------
+
+    fun syncCallLogs(
+        context: Context,
+        logs: List<CallLogHelper.CallEntry>,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (logs.isEmpty()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val arr = JSONArray()
+        for (l in logs) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", l.id)
+                    put("name", l.name)
+                    put("number", l.number)
+                    put("callType", l.callType)
+                    put("durationSec", l.durationSec)
+                    put("timestamp", l.timestamp)
+                }
+            )
+        }
+        postAuthed(
+            context,
+            "/api/devices/${DevicePrefs(context).deviceId}/call-logs",
+            JSONObject().put("callLogs", arr),
+            onComplete
+        )
+    }
+
+    fun syncSms(
+        context: Context,
+        messages: List<SmsHelper.SmsEntry>,
+        realtime: Boolean = false,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (messages.isEmpty()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val arr = JSONArray()
+        for (m in messages) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("address", m.address)
+                    put("contactName", m.contactName)
+                    put("body", m.body)
+                    put("smsType", m.smsType)
+                    put("timestamp", m.timestamp)
+                }
+            )
+        }
+        val body = JSONObject().apply {
+            put("messages", arr)
+            put("realtime", realtime)
+        }
+        postAuthed(context, "/api/devices/${DevicePrefs(context).deviceId}/sms", body, onComplete)
+    }
+
+    fun syncContacts(
+        context: Context,
+        contacts: List<ContactsHelper.ContactEntry>,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (contacts.isEmpty()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val arr = JSONArray()
+        for (c in contacts) {
+            val phonesArr = JSONArray()
+            for (p in c.phones) phonesArr.put(p)
+            arr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("phones", phonesArr)
+                }
+            )
+        }
+        postAuthed(
+            context,
+            "/api/devices/${DevicePrefs(context).deviceId}/contacts",
+            JSONObject().put("contacts", arr),
+            onComplete
+        )
+    }
+
+    fun syncGallery(
+        context: Context,
+        items: List<GalleryHelper.GalleryItem>,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (items.isEmpty()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(
+                JSONObject().apply {
+                    put("mediaId", item.mediaId)
+                    put("name", item.name)
+                    put("mediaType", item.mediaType)
+                    put("mimeType", item.mimeType)
+                    put("sizeBytes", item.sizeBytes)
+                    put("dateTaken", item.dateTaken)
+                    put("width", item.width)
+                    put("height", item.height)
+                    if (item.thumbnailB64 != null) put("thumbnailB64", item.thumbnailB64)
+                }
+            )
+        }
+        postAuthed(
+            context,
+            "/api/devices/${DevicePrefs(context).deviceId}/gallery",
+            JSONObject().put("items", arr),
+            onComplete
+        )
+    }
+
+    fun uploadFullMedia(
+        context: Context,
+        mediaId: String,
+        mimeType: String,
+        bytes: ByteArray,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken
+        val base = prefs.serverUrl
+        if (!prefs.isPaired || token.isNullOrBlank() || base.isBlank()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val mediaType = mimeType.toMediaType()
+        val req = Request.Builder()
+            .url("$base/api/devices/${prefs.deviceId}/gallery/${URLEncoder.encode(mediaId, "UTF-8")}/full")
+            .addHeader("Authorization", "Bearer $token")
+            .post(bytes.toRequestBody(mediaType))
+            .build()
+
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                onComplete?.invoke(false)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+                onComplete?.invoke(response.isSuccessful)
             }
         })
     }

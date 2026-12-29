@@ -11,7 +11,6 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 export const DB_PATH = path.join(DATA_DIR, 'kidmonitor.db');
 export const db = new DatabaseSync(DB_PATH);
 
-// Enable WAL mode & foreign keys for reliability and concurrent reads
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
 
@@ -155,16 +154,69 @@ export function initSchema() {
       timestamp INTEGER NOT NULL,
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
+
+    -- v6.0: Call Logs
+    CREATE TABLE IF NOT EXISTS call_logs (
+      device_id TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      name TEXT,
+      number TEXT,
+      call_type TEXT NOT NULL,
+      duration_sec INTEGER NOT NULL DEFAULT 0,
+      timestamp INTEGER NOT NULL,
+      PRIMARY KEY (device_id, external_id),
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    -- v6.0: SMS Messages
+    CREATE TABLE IF NOT EXISTS sms_messages (
+      device_id TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      address TEXT,
+      contact_name TEXT,
+      body TEXT,
+      sms_type TEXT NOT NULL,
+      timestamp INTEGER NOT NULL,
+      PRIMARY KEY (device_id, external_id),
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    -- v6.0: Contacts
+    CREATE TABLE IF NOT EXISTS contacts (
+      device_id TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      name TEXT,
+      phones_json TEXT NOT NULL DEFAULT '[]',
+      PRIMARY KEY (device_id, external_id),
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    -- v6.0: Remote Gallery metadata + small compressed JPEG thumbnails
+    CREATE TABLE IF NOT EXISTS gallery_items (
+      device_id TEXT NOT NULL,
+      media_id TEXT NOT NULL,
+      name TEXT,
+      media_type TEXT NOT NULL,
+      mime_type TEXT,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      date_taken INTEGER NOT NULL,
+      width INTEGER NOT NULL DEFAULT 0,
+      height INTEGER NOT NULL DEFAULT 0,
+      thumbnail_b64 TEXT,
+      PRIMARY KEY (device_id, media_id),
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
   `);
 
-  // Indexes for fast feed queries
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_notifications_dev_ts ON notifications(device_id, timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_alerts_dev_ts ON alerts(device_id, timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_loc_history_dev_ts ON location_history(device_id, timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_call_logs_dev_ts ON call_logs(device_id, timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_sms_dev_ts ON sms_messages(device_id, timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_gallery_dev_ts ON gallery_items(device_id, date_taken DESC);
   `);
 
-  // Seed default local admin account on first run
   const existingCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
   if (existingCount === 0) {
     const email = (process.env.ADMIN_EMAIL || 'admin@kidmonitor.local').toLowerCase();
@@ -186,7 +238,7 @@ export function formatDeviceRow(row) {
     name: row.name,
     model: row.model || 'Android Device',
     androidVersion: row.android_version || '',
-    appVersion: row.app_version || '5.0',
+    appVersion: row.app_version || '6.0',
     online: Boolean(row.online),
     batteryLevel: row.battery_level,
     isCharging: Boolean(row.is_charging),

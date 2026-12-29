@@ -186,7 +186,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Monitoring Active · v5.5"
+                android:text="Monitoring Active · v6.0"
                 android:textColor="@color/km_text_primary"
                 android:textSize="18sp"
                 android:textStyle="bold" />
@@ -434,6 +434,66 @@
                 android:layout_marginTop="8dp"
                 android:background="@drawable/bg_button_secondary"
                 android:text="@string/btn_screen_perm"
+                android:textAllCaps="false"
+                android:textColor="@color/km_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnRevokeScreen"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_button_secondary"
+                android:text="@string/btn_revoke_screen"
+                android:textAllCaps="false"
+                android:textColor="@color/km_danger"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnCallLogPerm"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_button_secondary"
+                android:text="@string/btn_call_log_perm"
+                android:textAllCaps="false"
+                android:textColor="@color/km_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnSmsPerm"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_button_secondary"
+                android:text="@string/btn_sms_perm"
+                android:textAllCaps="false"
+                android:textColor="@color/km_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnContactsPerm"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_button_secondary"
+                android:text="@string/btn_contacts_perm"
+                android:textAllCaps="false"
+                android:textColor="@color/km_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnGalleryPerm"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_button_secondary"
+                android:text="@string/btn_gallery_perm"
                 android:textAllCaps="false"
                 android:textColor="@color/km_text_primary"
                 android:textSize="13sp"

@@ -27,7 +27,23 @@ const seedInfo = initSchema();
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '12mb' }));
+
+// In-memory LRU cache for on-demand full-resolution gallery items (keeps Render disk clean)
+const fullMediaCache = new Map();
+const MAX_MEDIA_CACHE_ITEMS = 6;
+function storeFullMedia(deviceId, mediaId, mimeType, buffer) {
+  const key = `${deviceId}:${mediaId}`;
+  if (fullMediaCache.has(key)) fullMediaCache.delete(key);
+  fullMediaCache.set(key, { mimeType, buffer, storedAt: Date.now() });
+  while (fullMediaCache.size > MAX_MEDIA_CACHE_ITEMS) {
+    const oldest = fullMediaCache.keys().next().value;
+    fullMediaCache.delete(oldest);
+  }
+}
+function getFullMedia(deviceId, mediaId) {
+  return fullMediaCache.get(`${deviceId}:${mediaId}`) || null;
+}
 
 // Simple CORS support for local development (Vite proxy or cross-origin testing)
 app.use((req, res, next) => {
@@ -196,6 +212,8 @@ wss.on('connection', (ws, req) => {
           deviceId: dev.id,
           action: msg.action,
           facing: msg.facing || 'back',
+          mediaId: msg.mediaId || null,
+          mediaType: msg.mediaType || null,
           timestamp: Date.now(),
         };
         broadcastToDevice(dev.id, payload);
@@ -809,6 +827,295 @@ app.post('/api/devices/:deviceId/alerts', requireDevice, (req, res) => {
     alert,
   });
   res.status(201).json({ ok: true, alert });
+});
+
+// ---------------------------------------------------------------------------
+// v6.0: Call Logs, SMS, Contacts & Remote Gallery
+// ---------------------------------------------------------------------------
+app.get('/api/devices/:deviceId/call-logs', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const limit = Math.min(300, Math.max(1, Number(req.query.limit || 150)));
+  const rows = db
+    .prepare(
+      `SELECT external_id AS id, name, number, call_type AS callType, duration_sec AS durationSec, timestamp
+       FROM call_logs WHERE device_id = ? ORDER BY timestamp DESC LIMIT ?`
+    )
+    .all(dev.id, limit);
+  res.json({ callLogs: rows });
+});
+
+app.post('/api/devices/:deviceId/call-logs', requireDevice, (req, res) => {
+  const list = Array.isArray(req.body?.callLogs) ? req.body.callLogs : [];
+  const hadExisting =
+    db.prepare('SELECT COUNT(*) AS cnt FROM call_logs WHERE device_id = ?').get(req.device.id)
+      .cnt > 0;
+  const insertStmt = db.prepare(
+    `INSERT OR IGNORE INTO call_logs (device_id, external_id, name, number, call_type, duration_sec, timestamp)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  );
+  let inserted = 0;
+  let newestCall = null;
+  for (const item of list) {
+    const extId = String(item?.id || `${item?.number || ''}_${item?.timestamp || Date.now()}`);
+    const name = String(item?.name || '').trim();
+    const number = String(item?.number || 'Unknown').trim();
+    const callType = String(item?.callType || 'Incoming');
+    const durationSec = Math.max(0, Number(item?.durationSec || 0));
+    const ts = Number(item?.timestamp || Date.now());
+    const info = insertStmt.run(req.device.id, extId, name, number, callType, durationSec, ts);
+    if (info.changes > 0) {
+      inserted += 1;
+      if (!newestCall || ts > newestCall.timestamp) {
+        newestCall = { id: extId, name, number, callType, durationSec, timestamp: ts };
+      }
+    }
+  }
+
+  if (inserted > 0) {
+    broadcastToUser(req.device.user_id, {
+      type: 'call_logs_updated',
+      deviceId: req.device.id,
+      added: inserted,
+    });
+    if (hadExisting && newestCall) {
+      const label = newestCall.name || newestCall.number;
+      const alertTitle = `${newestCall.callType} Call`;
+      const alertMsg = `${label} (${newestCall.number})${newestCall.durationSec > 0 ? ` · ${newestCall.durationSec}s` : ''}`;
+      const resAlert = db
+        .prepare(
+          `INSERT INTO alerts (device_id, type, title, message, timestamp) VALUES (?, 'new_call', ?, ?, ?)`
+        )
+        .run(req.device.id, alertTitle, alertMsg, newestCall.timestamp);
+      broadcastToUser(req.device.user_id, {
+        type: 'alert_added',
+        deviceId: req.device.id,
+        alert: {
+          id: String(resAlert.lastInsertRowid),
+          type: 'new_call',
+          title: alertTitle,
+          message: alertMsg,
+          timestamp: newestCall.timestamp,
+        },
+      });
+    }
+  }
+  res.json({ ok: true, inserted });
+});
+
+app.get('/api/devices/:deviceId/sms', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const limit = Math.min(300, Math.max(1, Number(req.query.limit || 150)));
+  const rows = db
+    .prepare(
+      `SELECT external_id AS id, address, contact_name AS contactName, body, sms_type AS smsType, timestamp
+       FROM sms_messages WHERE device_id = ? ORDER BY timestamp DESC LIMIT ?`
+    )
+    .all(dev.id, limit);
+  res.json({ messages: rows });
+});
+
+app.post('/api/devices/:deviceId/sms', requireDevice, (req, res) => {
+  const list = Array.isArray(req.body?.messages) ? req.body.messages : [];
+  const hadExisting =
+    db.prepare('SELECT COUNT(*) AS cnt FROM sms_messages WHERE device_id = ?').get(req.device.id)
+      .cnt > 0;
+  const insertStmt = db.prepare(
+    `INSERT OR IGNORE INTO sms_messages (device_id, external_id, address, contact_name, body, sms_type, timestamp)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  );
+  let inserted = 0;
+  let newestSms = null;
+  for (const item of list) {
+    const ts = Number(item?.timestamp || Date.now());
+    const address = String(item?.address || 'Unknown').trim();
+    const body = String(item?.body || '');
+    const extId = String(item?.id || `${address}_${ts}_${body.slice(0, 12)}`);
+    const contactName = String(item?.contactName || '').trim();
+    const smsType = String(item?.smsType || 'Received');
+    const info = insertStmt.run(req.device.id, extId, address, contactName, body, smsType, ts);
+    if (info.changes > 0) {
+      inserted += 1;
+      if (!newestSms || ts > newestSms.timestamp) {
+        newestSms = { id: extId, address, contactName, body, smsType, timestamp: ts };
+      }
+    }
+  }
+
+  if (inserted > 0) {
+    broadcastToUser(req.device.user_id, {
+      type: 'sms_updated',
+      deviceId: req.device.id,
+      added: inserted,
+    });
+    if ((hadExisting || req.body?.realtime === true) && newestSms) {
+      const label = newestSms.contactName || newestSms.address;
+      const alertTitle = `${newestSms.smsType} SMS`;
+      const alertMsg = `${label}: ${newestSms.body.slice(0, 120)}`;
+      const resAlert = db
+        .prepare(
+          `INSERT INTO alerts (device_id, type, title, message, timestamp) VALUES (?, 'new_sms', ?, ?, ?)`
+        )
+        .run(req.device.id, alertTitle, alertMsg, newestSms.timestamp);
+      broadcastToUser(req.device.user_id, {
+        type: 'alert_added',
+        deviceId: req.device.id,
+        alert: {
+          id: String(resAlert.lastInsertRowid),
+          type: 'new_sms',
+          title: alertTitle,
+          message: alertMsg,
+          timestamp: newestSms.timestamp,
+        },
+      });
+    }
+  }
+  res.json({ ok: true, inserted });
+});
+
+app.get('/api/devices/:deviceId/contacts', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const rows = db
+    .prepare(
+      `SELECT external_id AS id, name, phones_json AS phonesJson
+       FROM contacts WHERE device_id = ? ORDER BY LOWER(name) ASC`
+    )
+    .all(dev.id);
+  res.json({
+    contacts: rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      phones: safeJsonParse(r.phonesJson, []),
+    })),
+  });
+});
+
+app.post('/api/devices/:deviceId/contacts', requireDevice, (req, res) => {
+  const list = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
+  const upsert = db.prepare(
+    `INSERT INTO contacts (device_id, external_id, name, phones_json)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(device_id, external_id) DO UPDATE SET
+       name = excluded.name,
+       phones_json = excluded.phones_json`
+  );
+  for (const c of list) {
+    const extId = String(c?.id || c?.name || '');
+    if (!extId) continue;
+    const name = String(c?.name || 'Unnamed');
+    const phones = Array.isArray(c?.phones) ? c.phones.map((p) => String(p)) : [];
+    upsert.run(req.device.id, extId, name, JSON.stringify(phones));
+  }
+  broadcastToUser(req.device.user_id, {
+    type: 'contacts_updated',
+    deviceId: req.device.id,
+    count: list.length,
+  });
+  res.json({ ok: true, count: list.length });
+});
+
+app.get('/api/devices/:deviceId/gallery', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const limit = Math.min(120, Math.max(1, Number(req.query.limit || 60)));
+  const rows = db
+    .prepare(
+      `SELECT media_id AS mediaId, name, media_type AS mediaType, mime_type AS mimeType,
+              size_bytes AS sizeBytes, date_taken AS dateTaken, width, height, thumbnail_b64 AS thumbnailB64
+       FROM gallery_items WHERE device_id = ? ORDER BY date_taken DESC LIMIT ?`
+    )
+    .all(dev.id, limit);
+  res.json({ items: rows });
+});
+
+app.post('/api/devices/:deviceId/gallery', requireDevice, (req, res) => {
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  const upsert = db.prepare(
+    `INSERT INTO gallery_items (
+       device_id, media_id, name, media_type, mime_type, size_bytes, date_taken, width, height, thumbnail_b64
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(device_id, media_id) DO UPDATE SET
+       name = excluded.name,
+       media_type = excluded.media_type,
+       mime_type = excluded.mime_type,
+       size_bytes = excluded.size_bytes,
+       date_taken = excluded.date_taken,
+       width = excluded.width,
+       height = excluded.height,
+       thumbnail_b64 = COALESCE(excluded.thumbnail_b64, gallery_items.thumbnail_b64)`
+  );
+  for (const item of items) {
+    const mediaId = String(item?.mediaId || '').trim();
+    if (!mediaId) continue;
+    upsert.run(
+      req.device.id,
+      mediaId,
+      String(item?.name || 'Media'),
+      String(item?.mediaType || 'image'),
+      String(item?.mimeType || 'image/jpeg'),
+      Math.max(0, Number(item?.sizeBytes || 0)),
+      Number(item?.dateTaken || Date.now()),
+      Math.max(0, Number(item?.width || 0)),
+      Math.max(0, Number(item?.height || 0)),
+      item?.thumbnailB64 ? String(item.thumbnailB64) : null
+    );
+  }
+  broadcastToUser(req.device.user_id, {
+    type: 'gallery_updated',
+    deviceId: req.device.id,
+    count: items.length,
+  });
+  res.json({ ok: true, count: items.length });
+});
+
+app.post(
+  '/api/devices/:deviceId/gallery/:mediaId/full',
+  requireDevice,
+  express.raw({ type: '*/*', limit: '28mb' }),
+  (req, res) => {
+    const mediaId = String(req.params.mediaId);
+    const mimeType = req.headers['content-type'] || 'application/octet-stream';
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
+    if (buf.length === 0) {
+      return res.status(400).json({ error: 'Empty media upload.' });
+    }
+    storeFullMedia(req.device.id, mediaId, mimeType, buf);
+    broadcastToUser(req.device.user_id, {
+      type: 'media_ready',
+      deviceId: req.device.id,
+      mediaId,
+      mimeType,
+      sizeBytes: buf.length,
+    });
+    res.json({ ok: true, sizeBytes: buf.length });
+  }
+);
+
+app.get('/api/devices/:deviceId/gallery/:mediaId/full', (req, res) => {
+  const token = extractBearerToken(req) || req.query.token;
+  const user = getUserByToken(token);
+  if (!user) return res.status(401).json({ error: 'Unauthorized.' });
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const cached = getFullMedia(dev.id, String(req.params.mediaId));
+  if (!cached) {
+    return res.status(404).json({ error: 'Media not cached yet. Request it from the phone.' });
+  }
+  res.setHeader('Content-Type', cached.mimeType);
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.send(cached.buffer);
 });
 
 // ---------------------------------------------------------------------------

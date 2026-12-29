@@ -12,6 +12,10 @@ import {
   Lock,
   Radar,
   Radio,
+  Phone,
+  MessageSquare,
+  Users,
+  Image,
 } from 'lucide-react';
 import { apiRequest, getToken, getWsUrl } from '../api';
 import { isDeviceOnline } from '../utils/formatters';
@@ -24,14 +28,22 @@ import AppUsageTab from './AppUsageTab';
 import ControlsTab from './ControlsTab';
 import GeofencesTab from './GeofencesTab';
 import LiveMonitorTab from './LiveMonitorTab';
+import CallsTab from './CallsTab';
+import SmsTab from './SmsTab';
+import ContactsTab from './ContactsTab';
+import GalleryTab from './GalleryTab';
 
 const TABS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'location', label: 'Location', icon: MapPin },
   { id: 'notifications', label: 'Notifications', icon: Bell },
+  { id: 'calls', label: 'Calls', icon: Phone },
+  { id: 'sms', label: 'SMS', icon: MessageSquare },
+  { id: 'contacts', label: 'Contacts', icon: Users },
+  { id: 'gallery', label: 'Gallery', icon: Image },
   { id: 'usage', label: 'App Usage', icon: BarChart3 },
   { id: 'controls', label: 'Controls', icon: Lock },
-  { id: 'geofences', label: 'Geofences & Alerts', icon: Radar },
+  { id: 'geofences', label: 'Geofences', icon: Radar },
   { id: 'live', label: 'Live Monitor', icon: Radio },
 ];
 
@@ -40,6 +52,7 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
   const wsListenersRef = useRef(new Set());
   const [wsConnected, setWsConnected] = useState(false);
   const [lastEvent, setLastEvent] = useState(null);
+  const [alertToast, setAlertToast] = useState(null);
 
   function subscribeWs(handler) {
     wsListenersRef.current.add(handler);
@@ -115,6 +128,11 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
           }
         });
         setLastEvent(msg);
+
+        if (msg.type === 'alert_added' && msg.alert) {
+          setAlertToast(msg.alert);
+          setTimeout(() => setAlertToast((curr) => (curr?.id === msg.alert.id ? null : curr)), 5000);
+        }
 
         if (msg.type === 'device_updated' && msg.device) {
           setDevices((prev) => {
@@ -225,6 +243,16 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
       </header>
 
       <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
+        {alertToast && (
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 shadow-sm dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
+            <div>
+              <span className="font-bold">{alertToast.title}:</span> {alertToast.message}
+            </div>
+            <button type="button" onClick={() => setAlertToast(null)} className="font-semibold hover:underline">
+              Dismiss
+            </button>
+          </div>
+        )}
         <section className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white sm:text-2xl">
@@ -396,6 +424,27 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
                 device={selectedDevice}
                 now={now}
                 lastEvent={lastEvent}
+              />
+            )}
+
+            {activeTab === 'calls' && (
+              <CallsTab device={selectedDevice} now={now} lastEvent={lastEvent} />
+            )}
+
+            {activeTab === 'sms' && (
+              <SmsTab device={selectedDevice} now={now} lastEvent={lastEvent} />
+            )}
+
+            {activeTab === 'contacts' && (
+              <ContactsTab device={selectedDevice} lastEvent={lastEvent} />
+            )}
+
+            {activeTab === 'gallery' && (
+              <GalleryTab
+                device={selectedDevice}
+                lastEvent={lastEvent}
+                sendWsMessage={sendWsMessage}
+                wsConnected={wsConnected}
               />
             )}
 

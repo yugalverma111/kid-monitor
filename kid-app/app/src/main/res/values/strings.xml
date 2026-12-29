@@ -23,6 +23,11 @@
     <string name="btn_camera_perm">Allow Camera Access</string>
     <string name="btn_mic_perm">Allow Microphone Access</string>
     <string name="btn_screen_perm">Authorize Screen Mirroring</string>
+    <string name="btn_revoke_screen">Revoke Screen Sharing</string>
+    <string name="btn_call_log_perm">Allow Call Logs Access</string>
+    <string name="btn_sms_perm">Allow SMS Access</string>
+    <string name="btn_contacts_perm">Allow Contacts Access</string>
+    <string name="btn_gallery_perm">Allow Photos &amp; Videos Access</string>
     <string name="btn_sync_now">Sync All Now</string>
     <string name="btn_unpair">Unpair Device</string>
     <string name="firebase_missing_notice">Firebase config missing: copy your google-services.json into kid-app/app/ and rebuild to enable live pairing and syncing.</string>

@@ -437,6 +437,17 @@ class WebRtcManager(
     }
 
     /**
+     * Explicit revocation called only when parent/user taps "Revoke Screen Sharing" on the phone.
+     */
+    @Synchronized
+    fun releaseScreenSession() {
+        teardownScreenCapturer()
+        if (currentMode == "screen") {
+            stop()
+        }
+    }
+
+    /**
      * Full teardown called on Service destroy / unpair. Stops MediaProjection completely.
      */
     @Synchronized
