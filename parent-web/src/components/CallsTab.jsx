@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, getApiBase, getToken } from '../api';
 import { formatTimestamp } from '../utils/formatters';
+import AmbientMicCard from './AmbientMicCard';
 
 const PAGE_SIZE = 100;
 
@@ -57,7 +58,7 @@ function getCallBadge(type) {
   }
 }
 
-export default function CallsTab({ device, lastEvent, refreshTick }) {
+export default function CallsTab({ device, lastEvent, refreshTick, ambient }) {
   const [logs, setLogs] = useState([]);
   const [total, setTotal] = useState(0);
   const [allTotal, setAllTotal] = useState(0);
@@ -145,6 +146,7 @@ export default function CallsTab({ device, lastEvent, refreshTick }) {
 
   return (
     <div className="space-y-4">
+      {ambient && <AmbientMicCard ambient={ambient} compact />}
       <div className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-soft dark:border-slate-800 dark:bg-slate-900 sm:p-5">
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative min-w-[200px] flex-1">

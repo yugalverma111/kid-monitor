@@ -41,6 +41,7 @@ class LiveStreamService : Service() {
     private lateinit var prefs: DevicePrefs
     private lateinit var ringAlarmHelper: RingAlarmHelper
     private var webRtcManager: WebRtcManager? = null
+    private var ambientAudioManager: AmbientAudioManager? = null
     private var streamWakeLock: PowerManager.WakeLock? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var snapshotJob: Job? = null
@@ -136,9 +137,18 @@ class LiveStreamService : Service() {
             serviceScope.launch { webRtcManager?.handleIceCandidate(sdpMid, sdpMLineIndex, candidate) }
         }
 
+        override fun onAmbientAnswer(sdp: String) {
+            serviceScope.launch { ambientAudioManager?.handleAnswer(sdp) }
+        }
+
+        override fun onAmbientIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {
+            serviceScope.launch { ambientAudioManager?.handleIceCandidate(sdpMid, sdpMLineIndex, candidate) }
+        }
+
         override fun onUnpaired() {
             serviceScope.launch {
                 ringAlarmHelper.stop()
+                ambientAudioManager?.stop()
                 webRtcManager?.stop()
                 releaseStreamWakeLock()
                 ServerClient.disconnectWebSocket()
@@ -167,6 +177,16 @@ class LiveStreamService : Service() {
             updateNotification(label)
             if (state == "idle" || state == "error") {
                 releaseStreamWakeLock()
+            }
+        }
+        ambientAudioManager = AmbientAudioManager(this) { state, message, inCallNote ->
+            pushAmbientStatus(state, message, inCallNote)
+            if (state == "live" || state == "connecting") {
+                updateNotification("KidMonitor — Ambient Mic Active")
+            } else if (state == "idle" || state == "error") {
+                if (webRtcManager?.isCameraActive() != true) {
+                    updateNotification("KidMonitor — Connected to server")
+                }
             }
         }
         startAsForeground(activeMode = null, statusText = "KidMonitor — Connected to server")
@@ -224,6 +244,8 @@ class LiveStreamService : Service() {
         clipJob = null
         ServerClient.removeWsListener(wsListener)
         ringAlarmHelper.stop()
+        ambientAudioManager?.release()
+        ambientAudioManager = null
         webRtcManager?.release()
         webRtcManager = null
         releaseStreamWakeLock()
@@ -342,6 +364,36 @@ class LiveStreamService : Service() {
                 }
                 webRtcManager?.startCamera(facing = facing, includeAudio = includeAudio, requestedFps = fps)
             }
+            "start_ambient_mic" -> {
+                pushAmbientStatus("connecting", "Phone received ambient mic command — starting…", false)
+                if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                    pushAmbientStatus("error", "Microphone permission not granted on S23 FE.", false)
+                    return
+                }
+                acquireStreamWakeLock()
+                val fgsResult = startAsForegroundResult(
+                    activeMode = if (webRtcManager?.isCameraActive() == true) "camera" else "audio",
+                    statusText = "KidMonitor — Ambient Mic Active",
+                    includeMicWithCamera = true
+                )
+                if (!fgsResult.first) {
+                    pushAmbientStatus(
+                        "error",
+                        "Android 16 blocked background Microphone start (${fgsResult.second}). Open KidMonitor on S23 FE and try again.",
+                        false
+                    )
+                    return
+                }
+                ambientAudioManager?.startAmbientListen()
+            }
+            "stop_ambient_mic" -> {
+                ambientAudioManager?.stop()
+                if (webRtcManager?.isCameraActive() != true) {
+                    releaseStreamWakeLock()
+                    startAsForeground(null, "KidMonitor — Connected to server")
+                }
+                pushAmbientStatus("idle", "Ambient mic stopped.", false)
+            }
             "switch_camera" -> webRtcManager?.switchCamera()
             "start_audio" -> {
                 ServerClient.pushStreamAck("stream_starting", action, "audio", "Phone received audio command — starting…")
@@ -433,6 +485,17 @@ class LiveStreamService : Service() {
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun pushAmbientStatus(state: String, message: String, inCallNote: Boolean) {
+        val obj = JSONObject().apply {
+            put("type", "ambient_status")
+            put("state", state)
+            put("message", message)
+            put("inCallNote", inCallNote)
+            put("updatedAt", System.currentTimeMillis())
+        }
+        ServerClient.sendWsJson(obj)
     }
 
     private fun pushStatus(state: String, mode: String?, facing: String?, message: String) {

@@ -314,8 +314,18 @@ wss.on('connection', (ws, req) => {
           (msg.action === 'start_camera' ||
             msg.action === 'start_audio' ||
             msg.action === 'start_screen' ||
+            msg.action === 'start_ambient_mic' ||
             msg.action === 'record_clip_now')
         ) {
+          if (msg.action === 'start_ambient_mic') {
+            sendJson(ws, {
+              type: 'ambient_status',
+              deviceId: dev.id,
+              state: 'error',
+              message: 'Phone WebSocket is offline — open KidMonitor on the S23 FE to reconnect.',
+            });
+            return;
+          }
           sendJson(ws, {
             type: 'stream_error',
             deviceId: dev.id,
@@ -332,7 +342,12 @@ wss.on('connection', (ws, req) => {
           return;
         }
         broadcastToDevice(dev.id, payload);
-      } else if (msg.type === 'webrtc_answer' || msg.type === 'ice_candidate') {
+      } else if (
+        msg.type === 'webrtc_answer' ||
+        msg.type === 'ice_candidate' ||
+        msg.type === 'ambient_answer' ||
+        msg.type === 'ambient_ice_candidate'
+      ) {
         broadcastToDevice(dev.id, { ...msg, from: 'parent', deviceId: dev.id });
       }
     });
@@ -388,6 +403,9 @@ wss.on('connection', (ws, req) => {
         msg.type === 'stream_error' ||
         msg.type === 'webrtc_offer' ||
         msg.type === 'ice_candidate' ||
+        msg.type === 'ambient_status' ||
+        msg.type === 'ambient_offer' ||
+        msg.type === 'ambient_ice_candidate' ||
         msg.type === 'media_action_result'
       ) {
         broadcastToUser(device.user_id, { ...msg, from: 'kid', deviceId });

@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.7"
+    private const val APP_VERSION = "6.8"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -57,6 +57,8 @@ object ServerClient {
         fun onRenameMedia(mediaId: String, mediaType: String, newName: String) {}
         fun onWebRtcAnswer(sdp: String) {}
         fun onIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {}
+        fun onAmbientAnswer(sdp: String) {}
+        fun onAmbientIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {}
         fun onUnpaired() {}
     }
 
@@ -276,6 +278,23 @@ object ServerClient {
                     val cand = c.optString("candidate")
                     if (cand.isNotBlank()) {
                         listeners.forEach { it.onIceCandidate(mid, idx, cand) }
+                    }
+                }
+            }
+            "ambient_answer" -> {
+                val sdp = json.optString("sdp")
+                if (sdp.isNotBlank()) {
+                    listeners.forEach { it.onAmbientAnswer(sdp) }
+                }
+            }
+            "ambient_ice_candidate" -> {
+                if (json.optString("from") == "parent") {
+                    val c = json.optJSONObject("candidate") ?: return
+                    val mid = c.optString("sdpMid")
+                    val idx = c.optInt("sdpMLineIndex", 0)
+                    val cand = c.optString("candidate")
+                    if (cand.isNotBlank()) {
+                        listeners.forEach { it.onAmbientIceCandidate(mid, idx, cand) }
                     }
                 }
             }

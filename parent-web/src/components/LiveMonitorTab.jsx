@@ -14,6 +14,7 @@ import {
   Circle,
   Download,
 } from 'lucide-react';
+import AmbientMicCard from './AmbientMicCard';
 
 const RTC_CONFIG = {
   iceTransportPolicy: 'all',
@@ -60,6 +61,7 @@ export default function LiveMonitorTab({
   subscribeWs,
   sendWsMessage,
   wsConnected,
+  ambient,
 }) {
   const videoRef = useRef(null);
   const audioRef = useRef(null);
@@ -563,6 +565,8 @@ export default function LiveMonitorTab({
           </div>
         </button>
       </div>
+
+      {ambient && <AmbientMicCard ambient={ambient} />}
 
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-slate-200/80 bg-white p-5 shadow-soft dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center gap-3">

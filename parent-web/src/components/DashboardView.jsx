@@ -35,6 +35,8 @@ import SmsTab from './SmsTab';
 import ContactsTab from './ContactsTab';
 import GalleryTab from './GalleryTab';
 import SnapshotsTab from './SnapshotsTab';
+import AmbientMicCard from './AmbientMicCard';
+import useAmbientMic from '../hooks/useAmbientMic';
 
 const TABS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -236,6 +238,12 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
 
   const onlineCount = devices.filter((d) => isDeviceOnline(d, now)).length;
   const selectedDevice = devices.find((d) => d.id === selectedDeviceId) || devices[0] || null;
+  const ambient = useAmbientMic({
+    device: selectedDevice,
+    subscribeWs,
+    sendWsMessage,
+    wsConnected,
+  });
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
@@ -278,14 +286,31 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
       </header>
 
       <main className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
+        <audio ref={ambient.audioRef} autoPlay className="hidden" />
         {alertToast && (
-          <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 shadow-sm dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 shadow-sm dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
             <div>
               <span className="font-bold">{alertToast.title}:</span> {alertToast.message}
             </div>
-            <button type="button" onClick={() => setAlertToast(null)} className="font-semibold hover:underline">
-              Dismiss
-            </button>
+            <div className="flex items-center gap-2">
+              {alertToast.type === 'new_call' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (ambient.state === 'live' || ambient.state === 'connecting') ambient.stop();
+                    else ambient.start();
+                  }}
+                  className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                >
+                  {ambient.state === 'live' || ambient.state === 'connecting'
+                    ? 'Stop Ambient Mic'
+                    : 'Listen Live (Ambient Mic)'}
+                </button>
+              )}
+              <button type="button" onClick={() => setAlertToast(null)} className="font-semibold hover:underline">
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
         <section className="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -399,6 +424,14 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
               })}
             </nav>
 
+            {(ambient.state === 'live' || ambient.state === 'connecting') &&
+              activeTab !== 'live' &&
+              activeTab !== 'calls' && (
+                <div className="mb-4">
+                  <AmbientMicCard ambient={ambient} compact />
+                </div>
+              )}
+
             {activeTab === 'overview' && (
               <div className="space-y-4">
                 <DeviceCard
@@ -467,7 +500,13 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
             )}
 
             {activeTab === 'calls' && (
-              <CallsTab device={selectedDevice} now={now} lastEvent={lastEvent} refreshTick={refreshTick} />
+              <CallsTab
+                device={selectedDevice}
+                now={now}
+                lastEvent={lastEvent}
+                refreshTick={refreshTick}
+                ambient={ambient}
+              />
             )}
 
             {activeTab === 'sms' && (
@@ -528,6 +567,7 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
                 subscribeWs={subscribeWs}
                 sendWsMessage={sendWsMessage}
                 wsConnected={wsConnected}
+                ambient={ambient}
               />
             )}
           </>
