@@ -1,0 +1,94 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Change this ONE line to your deployed Render / Railway HTTPS URL, OR pass:
+//   ./build-apk.sh -PSERVER_URL=https://your-app.onrender.com
+def defaultServerUrl = (project.findProperty('SERVER_URL') ?: 'https://REPLACE-WITH-YOUR-APP.onrender.com')
+        .toString()
+        .trim()
+        .replaceAll('/+$', '')
+
+android {
+    namespace = 'com.family.kidmonitor'
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = 'com.family.kidmonitor'
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 8
+        versionName = '5.3'
+        buildConfigField 'String', 'DEFAULT_SERVER_URL', "\"${defaultServerUrl}\""
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.18.0'
+    implementation 'androidx.appcompat:appcompat:1.8.0'
+    implementation 'androidx.activity:activity-ktx:1.13.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.10.0'
+
+    // Google Play Services Location for FusedLocationProviderClient
+    implementation 'com.google.android.gms:play-services-location:21.3.0'
+
+    // Maintained WebRTC Android library (uses standard org.webrtc.* APIs)
+    implementation 'io.getstream:stream-webrtc-android:1.3.10'
+
+    // OkHttp for self-hosted REST API + persistent WebSocket signaling
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
+
+// Automatically copy every debug APK build to ~/Desktop/android apk/
+tasks.register('copyDebugApkToDesktop') {
+    description = 'Copies the latest debug APK into ~/Desktop/android apk/ with version and timestamp.'
+    group = 'distribution'
+    onlyIf { !project.hasProperty('skipDesktopCopy') }
+
+    doLast {
+        def desktopDir = new File(System.getProperty('user.home'), 'Desktop/android apk')
+        if (!desktopDir.exists()) {
+            desktopDir.mkdirs()
+        }
+        def apkDir = layout.buildDirectory.dir('outputs/apk/debug').get().asFile
+        def apkFiles = apkDir.listFiles({ File f -> f.name.endsWith('.apk') } as FileFilter)
+        if (apkFiles == null || apkFiles.length == 0) {
+            throw new GradleException("No debug APK found in ${apkDir.absolutePath}")
+        }
+        def timestamp = new java.text.SimpleDateFormat('yyyyMMdd_HHmm').format(new Date())
+        def version = android.defaultConfig.versionName ?: '5.3'
+        def destFile = new File(desktopDir, "KidMonitor_v${version}_${timestamp}.apk")
+        java.nio.file.Files.copy(
+            apkFiles[0].toPath(),
+            destFile.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING
+        )
+        println("KidMonitor: Copied APK -> ${destFile.absolutePath}")
+    }
+}
+
+afterEvaluate {
+    tasks.matching { it.name == 'assembleDebug' }.configureEach {
+        finalizedBy('copyDebugApkToDesktop')
+    }
+}

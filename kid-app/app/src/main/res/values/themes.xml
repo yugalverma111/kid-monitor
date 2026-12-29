@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.KidMonitor" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">@color/km_primary</item>
+        <item name="colorPrimaryDark">@color/km_primary_pressed</item>
+        <item name="colorAccent">@color/km_primary</item>
+        <item name="android:windowBackground">@color/km_bg</item>
+        <item name="android:statusBarColor">@color/km_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="Theme.KidMonitor.BlockOverlay" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">@color/km_primary</item>
+        <item name="android:windowBackground">#0F172A</item>
+        <item name="android:statusBarColor">#0F172A</item>
+        <item name="android:navigationBarColor">#0F172A</item>
+        <item name="android:windowFullscreen">false</item>
+    </style>
+</resources>

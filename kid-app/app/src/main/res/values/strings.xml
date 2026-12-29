@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KidMonitor</string>
+    <string name="notification_channel_name">Device Monitoring Service</string>
+    <string name="notification_channel_desc">Keeps device status, battery, and GPS location synced with the parent dashboard.</string>
+    <string name="notification_title">KidMonitor Active</string>
+    <string name="live_notification_title">KidMonitor Live Monitor</string>
+    <string name="notification_listener_label">KidMonitor Notification Sync</string>
+    <string name="accessibility_service_label">KidMonitor App Controls</string>
+    <string name="accessibility_service_desc">Enforces parent app blocking rules, daily screen time limits, and instant lock overlays. Essential phone and emergency apps remain accessible.</string>
+    <string name="onboarding_title">Pair with Parent Dashboard</string>
+    <string name="onboarding_subtitle">Enter the 6-digit pairing code shown on your Parent Dashboard to link this device.</string>
+    <string name="hint_pairing_code">000000</string>
+    <string name="btn_pair">Pair Device</string>
+    <string name="btn_battery_opt">Disable Battery Optimization</string>
+    <string name="btn_battery_opt_done">Battery Optimization Disabled</string>
+    <string name="btn_notif_perm">Allow Notifications</string>
+    <string name="btn_loc_fg">Allow Location (While Using)</string>
+    <string name="btn_loc_bg">Allow Location All the Time</string>
+    <string name="btn_notif_access">Enable Notification Access</string>
+    <string name="btn_usage_access">Enable Usage Access</string>
+    <string name="btn_accessibility">Enable Accessibility Service</string>
+    <string name="btn_camera_perm">Allow Camera Access</string>
+    <string name="btn_mic_perm">Allow Microphone Access</string>
+    <string name="btn_screen_perm">Authorize Screen Mirroring</string>
+    <string name="btn_sync_now">Sync All Now</string>
+    <string name="btn_unpair">Unpair Device</string>
+    <string name="firebase_missing_notice">Firebase config missing: copy your google-services.json into kid-app/app/ and rebuild to enable live pairing and syncing.</string>
+</resources>

@@ -1,0 +1,10 @@
+node_modules
+**/node_modules
+parent-web/dist
+kid-app
+server/data/*.db
+server/data/*.db-shm
+server/data/*.db-wal
+.git
+.DS_Store
+*.apk

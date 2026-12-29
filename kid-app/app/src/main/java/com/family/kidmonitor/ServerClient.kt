@@ -1,0 +1,563 @@
+package com.family.kidmonitor
+
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.TimeUnit
+
+/**
+ * Self-hosted REST + WebSocket client connecting directly to the parent's local MacBook server.
+ * Zero Firebase / zero third-party cloud dependencies.
+ */
+object ServerClient {
+
+    private const val TAG = "KidServerClient"
+    private const val APP_VERSION = "5.3"
+    val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
+
+    fun isDefaultUrlConfigured(): Boolean =
+        DEFAULT_SERVER_URL.isNotBlank() &&
+            !DEFAULT_SERVER_URL.contains("REPLACE-WITH-YOUR-APP") &&
+            (DEFAULT_SERVER_URL.startsWith("https://") || DEFAULT_SERVER_URL.startsWith("http://"))
+
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    data class DeviceControls(
+        val blockedApps: Set<String> = emptySet(),
+        val isLocked: Boolean = false,
+        val lockMessage: String = KidAccessibilityService.DEFAULT_LOCK_MESSAGE,
+        val dailyLimitMinutes: Int = 0
+    )
+
+    interface WsEventListener {
+        fun onControlsUpdated(controls: DeviceControls) {}
+        fun onGeofencesUpdated(geofences: List<GeofenceManager.GeofenceZone>) {}
+        fun onCommand(action: String, facing: String) {}
+        fun onWebRtcAnswer(sdp: String) {}
+        fun onIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {}
+        fun onUnpaired() {}
+    }
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    private val listeners = CopyOnWriteArraySet<WsEventListener>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var webSocket: WebSocket? = null
+
+    @Volatile
+    private var wsConnected = false
+
+    @Volatile
+    private var reconnectScheduled = false
+
+    @Volatile
+    private var appContext: Context? = null
+
+    fun addWsListener(listener: WsEventListener) {
+        listeners.add(listener)
+    }
+
+    fun removeWsListener(listener: WsEventListener) {
+        listeners.remove(listener)
+    }
+
+    fun isWsConnected(): Boolean = wsConnected
+
+    fun connectWebSocket(context: Context) {
+        appContext = context.applicationContext
+        val prefs = DevicePrefs(context)
+        if (!prefs.isPaired) return
+        val token = prefs.deviceToken ?: return
+        val base = prefs.serverUrl
+        if (base.isBlank()) return
+        if (wsConnected || webSocket != null) return
+
+        val wsBase = base
+            .replaceFirst(Regex("^https://"), "wss://")
+            .replaceFirst(Regex("^http://"), "ws://")
+        val encodedToken = URLEncoder.encode(token, "UTF-8")
+        val encodedId = URLEncoder.encode(prefs.deviceId, "UTF-8")
+        val url = "$wsBase/ws?role=device&deviceId=$encodedId&token=$encodedToken"
+
+        val request = Request.Builder().url(url).build()
+        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                wsConnected = true
+                reconnectScheduled = false
+                Log.i(TAG, "Connected to local server WebSocket: $wsBase")
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleWsMessage(text)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                wsConnected = false
+                this@ServerClient.webSocket = null
+                if (code == 4001) return
+                scheduleReconnect()
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                wsConnected = false
+                this@ServerClient.webSocket = null
+                Log.w(TAG, "WebSocket failure: ${t.message}")
+                scheduleReconnect()
+            }
+        })
+    }
+
+    fun disconnectWebSocket() {
+        reconnectScheduled = false
+        wsConnected = false
+        try {
+            webSocket?.close(1000, "Stopped")
+        } catch (_: Exception) {
+        }
+        webSocket = null
+    }
+
+    fun sendWsJson(payload: JSONObject): Boolean {
+        val ws = webSocket ?: return false
+        return try {
+            ws.send(payload.toString())
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun scheduleReconnect() {
+        val ctx = appContext ?: return
+        if (reconnectScheduled) return
+        if (!DevicePrefs(ctx).isPaired) return
+        reconnectScheduled = true
+        mainHandler.postDelayed({
+            reconnectScheduled = false
+            connectWebSocket(ctx)
+        }, 4_000L)
+    }
+
+    private fun handleWsMessage(raw: String) {
+        val json = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return
+        }
+        when (json.optString("type")) {
+            "controls_updated" -> {
+                val obj = json.optJSONObject("controls") ?: return
+                val parsed = parseControls(obj)
+                // Persist immediately into DevicePrefs so KidAccessibilityService always sees latest rules
+                appContext?.let { ctx ->
+                    val prefs = DevicePrefs(ctx)
+                    prefs.cachedBlockedApps = parsed.blockedApps
+                    prefs.cachedIsLocked = parsed.isLocked
+                    prefs.cachedLockMessage = parsed.lockMessage
+                    prefs.cachedDailyLimitMinutes = parsed.dailyLimitMinutes
+                    ctx.sendBroadcast(
+                        android.content.Intent(KidAccessibilityService.ACTION_CONTROLS_UPDATED)
+                            .setPackage(ctx.packageName)
+                    )
+                }
+                listeners.forEach { it.onControlsUpdated(parsed) }
+            }
+            "geofences_updated" -> {
+                val arr = json.optJSONArray("geofences") ?: return
+                val zones = parseGeofences(arr)
+                listeners.forEach { it.onGeofencesUpdated(zones) }
+            }
+            "command" -> {
+                val action = json.optString("action")
+                val facing = json.optString("facing", "back")
+                if (action.isNotBlank()) {
+                    listeners.forEach { it.onCommand(action, facing) }
+                }
+            }
+            "webrtc_answer" -> {
+                val sdp = json.optString("sdp")
+                if (sdp.isNotBlank()) {
+                    listeners.forEach { it.onWebRtcAnswer(sdp) }
+                }
+            }
+            "ice_candidate" -> {
+                if (json.optString("from") == "parent") {
+                    val c = json.optJSONObject("candidate") ?: return
+                    val mid = c.optString("sdpMid")
+                    val idx = c.optInt("sdpMLineIndex", 0)
+                    val cand = c.optString("candidate")
+                    if (cand.isNotBlank()) {
+                        listeners.forEach { it.onIceCandidate(mid, idx, cand) }
+                    }
+                }
+            }
+            "unpaired" -> {
+                listeners.forEach { it.onUnpaired() }
+            }
+        }
+    }
+
+    private fun parseControls(obj: JSONObject): DeviceControls {
+        val blockedArr = obj.optJSONArray("blockedApps")
+        val blockedSet = mutableSetOf<String>()
+        if (blockedArr != null) {
+            for (i in 0 until blockedArr.length()) {
+                val pkg = blockedArr.optString(i)
+                if (pkg.isNotBlank()) blockedSet.add(pkg)
+            }
+        }
+        val msg = obj.optString("lockMessage").ifBlank { KidAccessibilityService.DEFAULT_LOCK_MESSAGE }
+        return DeviceControls(
+            blockedApps = blockedSet,
+            isLocked = obj.optBoolean("isLocked", false),
+            lockMessage = msg,
+            dailyLimitMinutes = obj.optInt("dailyLimitMinutes", 0).coerceAtLeast(0)
+        )
+    }
+
+    private fun parseGeofences(arr: JSONArray): List<GeofenceManager.GeofenceZone> {
+        val out = mutableListOf<GeofenceManager.GeofenceZone>()
+        for (i in 0 until arr.length()) {
+            val z = arr.optJSONObject(i) ?: continue
+            if (!z.optBoolean("active", true)) continue
+            val id = z.optString("id")
+            val name = z.optString("name", "Zone")
+            val lat = z.optDouble("lat", Double.NaN)
+            val lng = z.optDouble("lng", Double.NaN)
+            val radius = z.optDouble("radiusMeters", 200.0)
+            if (id.isNotBlank() && !lat.isNaN() && !lng.isNaN()) {
+                out.add(GeofenceManager.GeofenceZone(id, name, lat, lng, radius))
+            }
+        }
+        return out
+    }
+
+    // -----------------------------------------------------------------------
+    // REST API Methods
+    // -----------------------------------------------------------------------
+
+    fun pairWithServer(
+        context: Context,
+        rawServerUrl: String,
+        code: String,
+        batteryLevel: Int,
+        isCharging: Boolean,
+        chargingType: String,
+        onSuccess: (deviceName: String, deviceId: String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val base = DevicePrefs.normalizeUrl(rawServerUrl)
+        if (base.isBlank()) {
+            onError("Enter your MacBook server URL (e.g., http://192.168.1.5:3000).")
+            return
+        }
+
+        val prefs = DevicePrefs(context)
+        val bodyJson = JSONObject().apply {
+            put("code", code)
+            put("deviceId", prefs.deviceId)
+            put("model", Build.MODEL)
+            put("androidVersion", Build.VERSION.RELEASE)
+            put("appVersion", APP_VERSION)
+            put("batteryLevel", batteryLevel)
+            put("isCharging", isCharging)
+            put("chargingType", chargingType)
+        }
+
+        val request = Request.Builder()
+            .url("$base/api/pairing/claim")
+            .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                onError("Cannot reach server at $base (${e.message}). Check Wi-Fi and server URL.")
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.body?.string().orEmpty()
+                val json = try {
+                    JSONObject(raw)
+                } catch (_: Exception) {
+                    JSONObject()
+                }
+                if (!response.isSuccessful) {
+                    onError(json.optString("error", "Pairing failed (${response.code})."))
+                    return
+                }
+                val token = json.optString("deviceToken")
+                val devId = json.optString("deviceId", prefs.deviceId)
+                val devName = json.optString("deviceName", prefs.deviceName)
+                if (token.isBlank()) {
+                    onError("Server did not return a device token.")
+                    return
+                }
+                prefs.savePairing(base, token, devId, devName)
+                prefs.lastSyncMillis = System.currentTimeMillis()
+                prefs.lastBattery = batteryLevel
+                prefs.lastCharging = isCharging
+                connectWebSocket(context)
+                onSuccess(devName, devId)
+            }
+        })
+    }
+
+    private fun postAuthed(
+        context: Context,
+        path: String,
+        body: JSONObject,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken
+        val base = prefs.serverUrl
+        if (!prefs.isPaired || token.isNullOrBlank() || base.isBlank()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val req = Request.Builder()
+            .url("$base$path")
+            .addHeader("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                onComplete?.invoke(false)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+                onComplete?.invoke(response.isSuccessful)
+            }
+        })
+    }
+
+    fun syncStatus(
+        context: Context,
+        online: Boolean,
+        batteryLevel: Int,
+        isCharging: Boolean,
+        chargingType: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        val body = JSONObject().apply {
+            put("online", online)
+            put("batteryLevel", batteryLevel)
+            put("isCharging", isCharging)
+            put("chargingType", chargingType)
+            put("model", Build.MODEL)
+            put("androidVersion", Build.VERSION.RELEASE)
+            put("appVersion", APP_VERSION)
+        }
+        postAuthed(context, "/api/devices/${prefs.deviceId}/status", body) { ok ->
+            if (ok) {
+                prefs.lastSyncMillis = System.currentTimeMillis()
+                prefs.lastBattery = batteryLevel
+                prefs.lastCharging = isCharging
+            }
+            onComplete?.invoke(ok)
+        }
+    }
+
+    fun syncLocation(
+        context: Context,
+        lat: Double,
+        lng: Double,
+        accuracy: Float,
+        speed: Float,
+        timestampMillis: Long,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        val body = JSONObject().apply {
+            put("lat", lat)
+            put("lng", lng)
+            put("accuracy", accuracy.toDouble())
+            put("speed", speed.toDouble())
+            put("locationTimestamp", timestampMillis)
+        }
+        postAuthed(context, "/api/devices/${prefs.deviceId}/location", body) { ok ->
+            if (ok) prefs.lastLocationMillis = timestampMillis
+            onComplete?.invoke(ok)
+        }
+    }
+
+    fun saveNotification(
+        context: Context,
+        packageName: String,
+        appName: String,
+        title: String,
+        text: String,
+        timestamp: Long,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        val body = JSONObject().apply {
+            put("packageName", packageName)
+            put("appName", appName)
+            put("title", title)
+            put("text", text)
+            put("timestamp", timestamp)
+        }
+        postAuthed(context, "/api/devices/${prefs.deviceId}/notifications", body, onComplete)
+    }
+
+    fun syncAppUsage(
+        context: Context,
+        report: UsageStatsHelper.DailyUsageReport,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        prefs.lastUsageDate = report.dateKey
+        prefs.lastDailyUsageMinutes = report.totalMinutes
+
+        val appsArr = JSONArray()
+        for (a in report.apps) {
+            appsArr.put(
+                JSONObject().apply {
+                    put("packageName", a.packageName)
+                    put("appName", a.appName)
+                    put("durationMillis", a.durationMillis)
+                    put("durationMinutes", a.durationMinutes)
+                }
+            )
+        }
+        val body = JSONObject().apply {
+            put("date", report.dateKey)
+            put("totalMinutes", report.totalMinutes)
+            put("totalMillis", report.totalMillis)
+            put("apps", appsArr)
+        }
+        postAuthed(context, "/api/devices/${prefs.deviceId}/app-usage/${report.dateKey}", body) { ok ->
+            if (ok) prefs.lastUsageSyncMillis = System.currentTimeMillis()
+            onComplete?.invoke(ok)
+        }
+    }
+
+    fun syncInstalledApps(
+        context: Context,
+        apps: List<InstalledAppsHelper.InstalledApp>,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        if (apps.isEmpty()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val prefs = DevicePrefs(context)
+        val arr = JSONArray()
+        for (a in apps) {
+            arr.put(
+                JSONObject().apply {
+                    put("packageName", a.packageName)
+                    put("appName", a.appName)
+                    put("isSystem", a.isSystem)
+                }
+            )
+        }
+        val body = JSONObject().put("apps", arr)
+        postAuthed(context, "/api/devices/${prefs.deviceId}/installed-apps", body, onComplete)
+    }
+
+    fun writeAlert(
+        context: Context,
+        type: String,
+        title: String,
+        message: String,
+        geofenceId: String? = null,
+        geofenceName: String? = null,
+        lat: Double? = null,
+        lng: Double? = null,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        val body = JSONObject().apply {
+            put("type", type)
+            put("title", title)
+            put("message", message)
+            put("timestamp", System.currentTimeMillis())
+            if (geofenceId != null) put("geofenceId", geofenceId)
+            if (geofenceName != null) put("geofenceName", geofenceName)
+            if (lat != null) put("lat", lat)
+            if (lng != null) put("lng", lng)
+        }
+        postAuthed(context, "/api/devices/${prefs.deviceId}/alerts", body, onComplete)
+    }
+
+    fun fetchControls(context: Context, onResult: (DeviceControls) -> Unit) {
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken ?: return
+        if (!prefs.isPaired || prefs.serverUrl.isBlank()) return
+        val req = Request.Builder()
+            .url("${prefs.serverUrl}/api/devices/${prefs.deviceId}/controls")
+            .addHeader("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) return
+                val obj = try {
+                    JSONObject(raw).optJSONObject("controls")
+                } catch (_: Exception) {
+                    null
+                } ?: return
+                val parsed = parseControls(obj)
+                val prefsLocal = DevicePrefs(context)
+                prefsLocal.cachedBlockedApps = parsed.blockedApps
+                prefsLocal.cachedIsLocked = parsed.isLocked
+                prefsLocal.cachedLockMessage = parsed.lockMessage
+                prefsLocal.cachedDailyLimitMinutes = parsed.dailyLimitMinutes
+                onResult(parsed)
+            }
+        })
+    }
+
+    fun fetchGeofences(context: Context, onResult: (List<GeofenceManager.GeofenceZone>) -> Unit) {
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken ?: return
+        if (!prefs.isPaired || prefs.serverUrl.isBlank()) return
+        val req = Request.Builder()
+            .url("${prefs.serverUrl}/api/devices/${prefs.deviceId}/geofences")
+            .addHeader("Authorization", "Bearer $token")
+            .get()
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) {
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) return
+                val arr = try {
+                    JSONObject(raw).optJSONArray("geofences")
+                } catch (_: Exception) {
+                    null
+                } ?: return
+                onResult(parseGeofences(arr))
+            }
+        })
+    }
+}

@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: kidmonitor-server
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ADMIN_EMAIL
+        value: admin@kidmonitor.local
+      - key: ADMIN_PASSWORD
+        sync: false
+      # Optional: set DATA_DIR=/var/data if you attach a persistent disk in Render
