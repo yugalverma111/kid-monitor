@@ -121,34 +121,22 @@ class LiveStreamService : Service() {
         super.onCreate()
         prefs = DevicePrefs(this)
         ringAlarmHelper = RingAlarmHelper(this)
-        webRtcManager = WebRtcManager(
-            context = this,
-            onStatusChange = { state, mode, facing, message ->
-                pushStatus(state, mode, facing, message)
-                val label = when {
-                    mode == "screen" && (state == "live" || state == "connecting") ->
-                        "KidMonitor — Screen Sharing Active"
-                    mode == "camera" && (state == "live" || state == "connecting") ->
-                        "KidMonitor — Camera Active (${facing ?: "back"})"
-                    mode == "audio" && (state == "live" || state == "connecting") ->
-                        "KidMonitor — Audio Active"
-                    webRtcManager?.hasReusableScreenSession() == true ->
-                        "KidMonitor — Screen Sharing Ready (Paused)"
-                    else -> message
-                }
-                updateNotification(label)
-                if (state == "idle" || state == "error") {
-                    releaseStreamWakeLock()
-                }
-            },
-            onScreenSessionChanged = { alive ->
-                if (!alive) {
-                    serviceScope.launch {
-                        startAsForeground(null, "KidMonitor — Connected to server")
-                    }
-                }
+        webRtcManager = WebRtcManager(this) { state, mode, facing, message ->
+            pushStatus(state, mode, facing, message)
+            val label = when {
+                mode == "screen" && (state == "live" || state == "connecting") ->
+                    "KidMonitor — Screen Sharing Active"
+                mode == "camera" && (state == "live" || state == "connecting") ->
+                    "KidMonitor — Camera Active (${facing ?: "back"})"
+                mode == "audio" && (state == "live" || state == "connecting") ->
+                    "KidMonitor — Audio Active"
+                else -> "KidMonitor — Connected to server"
             }
-        )
+            updateNotification(label)
+            if (state == "idle" || state == "error") {
+                releaseStreamWakeLock()
+            }
+        }
         startAsForeground(activeMode = null, statusText = "KidMonitor — Connected to server")
         ServerClient.addWsListener(wsListener)
         ServerClient.connectWebSocket(this)
@@ -162,26 +150,10 @@ class LiveStreamService : Service() {
         }
         if (intent?.action == ACTION_REVOKE_SCREEN) {
             serviceScope.launch {
-                webRtcManager?.releaseScreenSession()
+                webRtcManager?.stop()
                 MediaProjectionHolder.clear()
-                dismissScreenPromptNotification()
                 startAsForeground(null, "KidMonitor — Connected to server")
                 pushStatus("idle", null, null, "Screen sharing revoked on phone.")
-            }
-            return START_STICKY
-        }
-        if (intent?.action == ACTION_SCREEN_AUTHORIZED) {
-            dismissScreenPromptNotification()
-            serviceScope.launch {
-                updateNotification("KidMonitor — Screen Sharing Authorized")
-                pushStatus("idle", null, null, "Screen sharing authorized on S23 FE — ready to mirror.")
-            }
-            return START_STICKY
-        }
-        if (intent?.action == ACTION_SCREEN_DENIED) {
-            dismissScreenPromptNotification()
-            serviceScope.launch {
-                pushStatus("idle", null, null, "Screen sharing prompt cancelled on phone.")
             }
             return START_STICKY
         }
@@ -244,24 +216,11 @@ class LiveStreamService : Service() {
                     state = "idle",
                     mode = null,
                     facing = null,
-                    message = if (isScreenAuthorized()) {
-                        "Screen sharing ready (standard MediaProjection)."
+                    message = if (MediaProjectionHolder.hasToken()) {
+                        "Screen sharing authorized on phone."
                     } else {
-                        "Screen sharing permission needed on device."
+                        "Ready for Camera, Audio, or Screen Mirroring."
                     }
-                )
-            }
-            "prompt_screen_permission" -> {
-                if (isScreenAuthorized()) {
-                    pushStatus("idle", null, null, "Screen sharing is already authorized on S23 FE.")
-                    return
-                }
-                showScreenConsentPromptNotification()
-                pushStatus(
-                    "idle",
-                    null,
-                    null,
-                    "Prompt sent to S23 FE — tap the notification to approve screen sharing."
                 )
             }
             "start_camera" -> {
@@ -321,21 +280,13 @@ class LiveStreamService : Service() {
                 webRtcManager?.startAudioOnly()
             }
             "start_screen" -> {
-                val reusable = webRtcManager?.hasReusableScreenSession() == true
-                if (reusable) {
-                    acquireStreamWakeLock()
-                    // Keep existing MEDIA_PROJECTION foreground service alive; reuse live capturer!
-                    updateNotification("Resuming screen mirroring…")
-                    webRtcManager?.startScreenMirror(null)
-                    return
-                }
                 val token = MediaProjectionHolder.peekCopy()
                 if (token == null) {
                     pushStatus(
                         "error",
                         null,
                         null,
-                        "Screen sharing permission needed on device — tap 'Send Prompt to Phone'."
+                        "Screen sharing not authorized — open KidMonitor on the S23 FE and tap 'Authorize Screen Mirroring'."
                     )
                     return
                 }
@@ -348,7 +299,7 @@ class LiveStreamService : Service() {
                         "error",
                         null,
                         null,
-                        "Screen sharing permission needed on device (${fgsResult.second})."
+                        "Screen sharing permission required — open KidMonitor on S23 FE and tap 'Authorize Screen Mirroring'."
                     )
                     return
                 }
@@ -357,13 +308,7 @@ class LiveStreamService : Service() {
             "stop_stream" -> {
                 webRtcManager?.stop()
                 releaseStreamWakeLock()
-                // Keep MEDIA_PROJECTION FGS alive when a reusable screen session is in standby
-                // so Android 14–16 does NOT invalidate the projection or re-prompt next time!
-                if (webRtcManager?.hasReusableScreenSession() == true) {
-                    updateNotification("KidMonitor — Screen Sharing Ready (Paused)")
-                } else {
-                    startAsForeground(null, "KidMonitor — Connected to server")
-                }
+                startAsForeground(null, "KidMonitor — Connected to server")
                 pushStatus("idle", null, null, "Stream stopped.")
             }
             "ring_device" -> {
@@ -408,58 +353,14 @@ class LiveStreamService : Service() {
         }
     }
 
-    private fun isScreenAuthorized(): Boolean =
-        MediaProjectionHolder.hasToken() || webRtcManager?.hasReusableScreenSession() == true
-
-    private fun showScreenConsentPromptNotification() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_REQUEST_SCREEN_PERMISSION, true)
-        }
-        val pi = PendingIntent.getActivity(
-            this,
-            PROMPT_NOTIFICATION_ID,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = NotificationCompat.Builder(this, KidMonitorApp.PROMPT_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_shield_stat)
-            .setContentTitle("Screen Sharing Request")
-            .setContentText("Tap to review and authorize KidMonitor screen sharing.")
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setAutoCancel(true)
-            .setContentIntent(pi)
-            .addAction(R.drawable.ic_shield_stat, "Authorize", pi)
-            .build()
-        try {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm?.notify(PROMPT_NOTIFICATION_ID, notification)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun dismissScreenPromptNotification() {
-        try {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm?.cancel(PROMPT_NOTIFICATION_ID)
-        } catch (_: Exception) {
-        }
-    }
-
     private fun pushStatus(state: String, mode: String?, facing: String?, message: String) {
-        val screenAuthorized = isScreenAuthorized()
         val obj = JSONObject().apply {
             put("type", "live_status")
             put("state", state)
             put("mode", mode ?: JSONObject.NULL)
             put("facing", facing ?: JSONObject.NULL)
             put("ringing", ringAlarmHelper.isActive())
-            put("screenAuthorized", screenAuthorized)
-            put("screenSessionActive", webRtcManager?.hasReusableScreenSession() == true)
-            put("screenPermissionNeeded", !screenAuthorized)
+            put("screenAuthorized", MediaProjectionHolder.hasToken())
             put("message", message)
             put("updatedAt", System.currentTimeMillis())
         }
@@ -477,12 +378,6 @@ class LiveStreamService : Service() {
         val notification = buildNotification(statusText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            // CRITICAL Android 14/15/16 FIX: Keep MEDIA_PROJECTION flag attached whenever a
-            // screen capture session is alive in standby so switching Screen -> Camera -> Screen
-            // NEVER kills the MediaProjection or forces a re-prompt on the phone!
-            if (webRtcManager?.hasReusableScreenSession() == true) {
-                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            }
             when (activeMode) {
                 "camera" -> {
                     if (!hasPermission(Manifest.permission.CAMERA)) {
@@ -500,7 +395,7 @@ class LiveStreamService : Service() {
                     fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
                 "screen" -> {
-                    if (!MediaProjectionHolder.hasToken() && webRtcManager?.hasReusableScreenSession() != true) {
+                    if (!MediaProjectionHolder.hasToken()) {
                         return false to "MediaProjection token missing"
                     }
                     fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
@@ -562,35 +457,10 @@ class LiveStreamService : Service() {
     companion object {
         private const val TAG = "KidLiveStreamService"
         private const val NOTIFICATION_ID = 1002
-        const val PROMPT_NOTIFICATION_ID = 1003
         private const val RESTART_REQUEST_CODE = 5101
         const val ACTION_START = "com.family.kidmonitor.action.LIVE_START"
         const val ACTION_STOP = "com.family.kidmonitor.action.LIVE_STOP"
         const val ACTION_REVOKE_SCREEN = "com.family.kidmonitor.action.REVOKE_SCREEN"
-        const val ACTION_SCREEN_AUTHORIZED = "com.family.kidmonitor.action.SCREEN_AUTHORIZED"
-        const val ACTION_SCREEN_DENIED = "com.family.kidmonitor.action.SCREEN_DENIED"
-
-        fun notifyScreenAuthorized(context: Context) {
-            val intent = Intent(context, LiveStreamService::class.java).apply {
-                action = ACTION_SCREEN_AUTHORIZED
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        }
-
-        fun notifyScreenDenied(context: Context) {
-            val intent = Intent(context, LiveStreamService::class.java).apply {
-                action = ACTION_SCREEN_DENIED
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        }
 
         fun revokeScreenSharing(context: Context) {
             val intent = Intent(context, LiveStreamService::class.java).apply {

@@ -9,14 +9,12 @@ class KidMonitorApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannels()
+        createNotificationChannel()
     }
 
-    private fun createNotificationChannels() {
+    private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java) ?: return
-
-            val serviceChannel = NotificationChannel(
+            val channel = NotificationChannel(
                 CHANNEL_ID,
                 getString(R.string.notification_channel_name),
                 NotificationManager.IMPORTANCE_LOW
@@ -24,23 +22,12 @@ class KidMonitorApp : Application() {
                 description = getString(R.string.notification_channel_desc)
                 setShowBadge(false)
             }
-            manager.createNotificationChannel(serviceChannel)
-
-            // Dedicated high-priority channel for transparent one-tap consent prompts
-            val promptChannel = NotificationChannel(
-                PROMPT_CHANNEL_ID,
-                "Screen Sharing Prompts",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Prompts to review and authorize standard Android screen sharing."
-                setShowBadge(true)
-            }
-            manager.createNotificationChannel(promptChannel)
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.createNotificationChannel(channel)
         }
     }
 
     companion object {
         const val CHANNEL_ID = "kid_monitor_service_channel"
-        const val PROMPT_CHANNEL_ID = "kid_monitor_prompts_channel"
     }
 }

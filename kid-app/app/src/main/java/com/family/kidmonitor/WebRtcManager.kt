@@ -22,46 +22,35 @@ import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * High-performance WebRTC manager tuned for 4G/5G + TURN relay on Samsung Galaxy S23 FE:
- * - Camera: 640x480 @ 24 fps, bitrate capped 200kbps–700kbps (smooth over mobile data)
- * - Screen Mirroring: 480x854 @ 20 fps, bitrate capped 200kbps–750kbps
- * - Persistent ScreenCapturerAndroid: on Stop Stream we ONLY close/detach the PeerConnection
- *   and VideoTrack instead of calling mediaProjection.stop(), so subsequent Screen Mirroring
- *   sessions reuse the active Android 14/15/16 MediaProjection without re-prompting on the phone!
+ * Clean, isolated WebRTC manager tuned for 4G/5G + TURN relay on Samsung Galaxy S23 FE:
+ * - Every stream mode (Camera, One-Way Audio, Screen Mirroring) starts with a fresh
+ *   PeerConnection, Video/AudioSource, Video/AudioTrack, and Capturer, and disposes
+ *   everything cleanly on stop() so Camera & Mic work reliably every single time.
+ * - Camera: 640x480 @ 24 fps, bitrate capped 200kbps–700kbps.
+ * - Screen Mirroring: 480x854 @ 20 fps, bitrate capped 200kbps–750kbps.
  */
 class WebRtcManager(
     private val context: Context,
-    private val onStatusChange: (state: String, mode: String?, facing: String?, message: String) -> Unit,
-    private val onScreenSessionChanged: (alive: Boolean) -> Unit = {}
+    private val onStatusChange: (state: String, mode: String?, facing: String?, message: String) -> Unit
 ) {
 
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
-
-    // Disposable per-session camera & audio resources
-    private var cameraCapturer: CameraVideoCapturer? = null
-    private var cameraSurfaceHelper: SurfaceTextureHelper? = null
-    private var cameraVideoSource: VideoSource? = null
-    private var cameraVideoTrack: VideoTrack? = null
+    private var videoCapturer: VideoCapturer? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var videoSource: VideoSource? = null
+    private var videoTrack: VideoTrack? = null
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
-
-    // Persistent ScreenCapturerAndroid (kept alive across Stop/Start so Android 16 doesn't re-ask)
-    private var screenCapturer: ScreenCapturerAndroid? = null
-    private var screenSurfaceHelper: SurfaceTextureHelper? = null
-    private var screenVideoSource: VideoSource? = null
-    private var screenVideoTrack: VideoTrack? = null
-
-    @Volatile
-    private var isScreenSessionAlive: Boolean = false
-
     private var currentVideoSender: RtpSender? = null
+
     private val pendingIceCandidates = CopyOnWriteArrayList<IceCandidate>()
 
     @Volatile
@@ -76,12 +65,10 @@ class WebRtcManager(
     @Volatile
     private var isFactoryInitialized = false
 
-    fun hasReusableScreenSession(): Boolean =
-        isScreenSessionAlive && screenCapturer != null && screenVideoSource != null
+    @Volatile
+    private var isStopping = false
 
     private fun ensureFactory() {
-        if (factory != null && eglBase != null) return
-
         if (!isFactoryInitialized) {
             val initOptions = PeerConnectionFactory.InitializationOptions.builder(context)
                 .setEnableInternalTracer(false)
@@ -104,70 +91,15 @@ class WebRtcManager(
 
     @Synchronized
     fun startCamera(facing: String = "back", includeAudio: Boolean = false) {
-        val targetFacing = if (facing.equals("front", ignoreCase = true)) "front" else "back"
-
-        // Fast seamless swap when switching Screen -> Camera: reuse PeerConnection & keep MediaProjection alive!
-        val canSwapTrack = currentMode == "screen" &&
-            peerConnection != null &&
-            currentVideoSender != null &&
-            factory != null &&
-            eglBase != null
-
-        if (canSwapTrack) {
-            onStatusChange("connecting", "camera", targetFacing, "Switching to $targetFacing camera…")
-            try {
-                screenVideoTrack?.setEnabled(false)
-                disposeCameraOnly()
-
-                val capturer = createCameraCapturer(targetFacing)
-                    ?: throw IllegalStateException("No $targetFacing camera available on this device.")
-                cameraCapturer = capturer
-
-                val eglContext = eglBase!!.eglBaseContext
-                cameraSurfaceHelper = SurfaceTextureHelper.create("KidCamThread", eglContext)
-                cameraVideoSource = factory!!.createVideoSource(false)
-                capturer.initialize(cameraSurfaceHelper, context, cameraVideoSource!!.capturerObserver)
-                capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
-
-                cameraVideoTrack = factory!!.createVideoTrack("kid_cam_track_${System.currentTimeMillis()}", cameraVideoSource)
-                cameraVideoTrack?.setEnabled(true)
-
-                val swapped = currentVideoSender?.setTrack(cameraVideoTrack, false) == true
-                if (swapped) {
-                    currentMode = "camera"
-                    currentFacing = targetFacing
-                    applyVideoBitrateCap(currentVideoSender, CAMERA_MAX_BITRATE_BPS, CAMERA_FPS)
-                    onStatusChange(
-                        "live",
-                        "camera",
-                        currentFacing,
-                        "Streaming $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${CAMERA_FPS}fps)"
-                    )
-                    return
-                }
-                Log.w(TAG, "RtpSender.setTrack swap to camera returned false; renegotiating.")
-                disposeCameraOnly()
-            } catch (se: SecurityException) {
-                Log.e(TAG, "Camera swap SecurityException", se)
-                disposeCameraOnly()
-                screenVideoTrack?.setEnabled(true)
-                onStatusChange(
-                    "error",
-                    currentMode,
-                    currentFacing,
-                    "Camera blocked by Android while-in-use restriction (${se.message}). Open KidMonitor on phone and try again."
-                )
-                return
-            } catch (e: Exception) {
-                Log.w(TAG, "Seamless camera swap failed, falling back to full offer: ${e.message}")
-                disposeCameraOnly()
-            }
-        }
-
         stop()
         currentMode = "camera"
-        currentFacing = targetFacing
-        onStatusChange("connecting", "camera", currentFacing, "Opening $currentFacing camera (640x480 @ ${CAMERA_FPS}fps)…")
+        currentFacing = if (facing.equals("front", ignoreCase = true)) "front" else "back"
+        onStatusChange(
+            "connecting",
+            "camera",
+            currentFacing,
+            "Opening $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${CAMERA_FPS}fps)…"
+        )
 
         try {
             ensureFactory()
@@ -175,17 +107,17 @@ class WebRtcManager(
 
             val capturer = createCameraCapturer(currentFacing)
                 ?: throw IllegalStateException("No $currentFacing camera available on this device.")
-            cameraCapturer = capturer
+            videoCapturer = capturer
 
             val eglContext = eglBase!!.eglBaseContext
-            cameraSurfaceHelper = SurfaceTextureHelper.create("KidCamThread", eglContext)
-            cameraVideoSource = factory!!.createVideoSource(false)
-            capturer.initialize(cameraSurfaceHelper, context, cameraVideoSource!!.capturerObserver)
+            surfaceTextureHelper = SurfaceTextureHelper.create("KidCamThread", eglContext)
+            videoSource = factory!!.createVideoSource(false)
+            capturer.initialize(surfaceTextureHelper, context, videoSource!!.capturerObserver)
             capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
 
-            cameraVideoTrack = factory!!.createVideoTrack("kid_video_track", cameraVideoSource)
-            cameraVideoTrack?.setEnabled(true)
-            currentVideoSender = peerConnection?.addTrack(cameraVideoTrack, listOf("kid_stream"))
+            videoTrack = factory!!.createVideoTrack("kid_video_track", videoSource)
+            videoTrack?.setEnabled(true)
+            currentVideoSender = peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
             applyVideoBitrateCap(currentVideoSender, CAMERA_MAX_BITRATE_BPS, CAMERA_FPS)
 
             var audioWarning = ""
@@ -221,7 +153,7 @@ class WebRtcManager(
     }
 
     fun switchCamera() {
-        val capturer = cameraCapturer ?: run {
+        val capturer = videoCapturer as? CameraVideoCapturer ?: run {
             onStatusChange("error", currentMode, currentFacing, "Camera stream is not active.")
             return
         }
@@ -270,123 +202,78 @@ class WebRtcManager(
         }
     }
 
-    /**
-     * Reuses the existing ScreenCapturerAndroid/MediaProjection if already running (NO re-prompt!),
-     * otherwise initializes a new one from the authorized MediaProjection token.
-     */
     @Synchronized
     fun startScreenMirror(projectionData: Intent?) {
-        // Fast seamless swap when switching Camera -> Screen: reuse PeerConnection & alive MediaProjection!
-        val canSwapTrack = currentMode == "camera" &&
-            hasReusableScreenSession() &&
-            peerConnection != null &&
-            currentVideoSender != null &&
-            factory != null
-
-        if (canSwapTrack) {
-            onStatusChange("connecting", "screen", null, "Switching back to screen sharing…")
-            try {
-                audioTrack?.setEnabled(false)
-                if (screenVideoTrack == null) {
-                    screenVideoTrack = factory!!.createVideoTrack(
-                        "kid_screen_track_${System.currentTimeMillis()}",
-                        screenVideoSource
-                    )
-                }
-                screenVideoTrack?.setEnabled(true)
-                val swapped = currentVideoSender?.setTrack(screenVideoTrack, false) == true
-                if (swapped) {
-                    disposeCameraOnly()
-                    currentMode = "screen"
-                    applyVideoBitrateCap(currentVideoSender, SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
-                    onStatusChange(
-                        "live",
-                        "screen",
-                        null,
-                        "Mirroring screen (${SCREEN_WIDTH}x${SCREEN_HEIGHT} @ ${SCREEN_FPS}fps)"
-                    )
-                    return
-                }
-                Log.w(TAG, "RtpSender.setTrack swap to screen returned false; renegotiating.")
-            } catch (e: Exception) {
-                Log.w(TAG, "Seamless screen swap failed, falling back to full offer: ${e.message}")
-            }
-        }
-
-        // Close any previous PeerConnection / camera / audio WITHOUT stopping active MediaProjection
         stop()
         currentMode = "screen"
+
+        if (projectionData == null) {
+            onStatusChange(
+                "error",
+                null,
+                null,
+                "Screen sharing not authorized — open KidMonitor on S23 FE and tap 'Authorize Screen Mirroring'."
+            )
+            return
+        }
+
+        onStatusChange(
+            "connecting",
+            "screen",
+            null,
+            "Starting screen mirroring (${SCREEN_WIDTH}x${SCREEN_HEIGHT} @ ${SCREEN_FPS}fps)…"
+        )
 
         try {
             ensureFactory()
             createPeerConnection()
 
-            if (!hasReusableScreenSession()) {
-                if (projectionData == null) {
-                    throw IllegalStateException("Screen sharing permission needed on device — tap 'Send Prompt to Phone'.")
-                }
-                onStatusChange("connecting", "screen", null, "Starting screen mirroring (${SCREEN_WIDTH}x${SCREEN_HEIGHT} @ ${SCREEN_FPS}fps)…")
-
-                val capturer = ScreenCapturerAndroid(
-                    projectionData,
-                    object : MediaProjection.Callback() {
-                        override fun onStop() {
-                            Log.i(TAG, "MediaProjection stopped by Android system.")
-                            handleSystemProjectionStop()
+            val capturer = ScreenCapturerAndroid(
+                projectionData,
+                object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        if (isStopping) return
+                        Log.i(TAG, "MediaProjection stopped by Android system.")
+                        MediaProjectionHolder.clear()
+                        if (currentMode == "screen") {
+                            stop()
+                            onStatusChange(
+                                "idle",
+                                null,
+                                null,
+                                "Screen sharing ended — tap 'Authorize Screen Mirroring' in KidMonitor on the S23 FE to share again."
+                            )
                         }
                     }
-                )
-                val eglContext = eglBase!!.eglBaseContext
-                val surfHelper = SurfaceTextureHelper.create("KidScreenThread", eglContext)
-                val source = factory!!.createVideoSource(true)
-                capturer.initialize(surfHelper, context, source.capturerObserver)
-                capturer.startCapture(SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_FPS)
+                }
+            )
+            videoCapturer = capturer
 
-                screenCapturer = capturer
-                screenSurfaceHelper = surfHelper
-                screenVideoSource = source
-                isScreenSessionAlive = true
-                onScreenSessionChanged(true)
-            } else {
-                onStatusChange("connecting", "screen", null, "Resuming screen mirroring…")
-            }
+            val eglContext = eglBase!!.eglBaseContext
+            surfaceTextureHelper = SurfaceTextureHelper.create("KidScreenThread", eglContext)
+            videoSource = factory!!.createVideoSource(true)
+            capturer.initialize(surfaceTextureHelper, context, videoSource!!.capturerObserver)
+            capturer.startCapture(SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_FPS)
 
-            // Create a fresh track bound to the persistent screenVideoSource
-            screenVideoTrack = factory!!.createVideoTrack("kid_screen_track_${System.currentTimeMillis()}", screenVideoSource)
-            screenVideoTrack?.setEnabled(true)
-            currentVideoSender = peerConnection?.addTrack(screenVideoTrack, listOf("kid_stream"))
+            videoTrack = factory!!.createVideoTrack("kid_screen_track", videoSource)
+            videoTrack?.setEnabled(true)
+            currentVideoSender = peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
             applyVideoBitrateCap(currentVideoSender, SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
 
             createAndSendOffer("screen", "", SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
         } catch (se: SecurityException) {
             Log.e(TAG, "Screen share SecurityException", se)
-            teardownScreenCapturer()
             MediaProjectionHolder.clear()
-            onScreenSessionChanged(false)
             stop()
             onStatusChange(
                 "error",
                 null,
                 null,
-                "Screen sharing permission needed on device (${se.message})."
-            )
-        } catch (e: IllegalStateException) {
-            Log.e(TAG, "Screen share IllegalStateException", e)
-            teardownScreenCapturer()
-            MediaProjectionHolder.clear()
-            onScreenSessionChanged(false)
-            stop()
-            onStatusChange(
-                "error",
-                null,
-                null,
-                e.message ?: "Screen sharing permission needed on device."
+                "Screen sharing permission required — open KidMonitor on S23 FE and tap 'Authorize Screen Mirroring'."
             )
         } catch (e: Exception) {
             Log.e(TAG, "startScreenMirror failed", e)
-            teardownScreenCapturer()
             MediaProjectionHolder.clear()
-            onScreenSessionChanged(false)
             stop()
             onStatusChange(
                 "error",
@@ -406,13 +293,14 @@ class WebRtcManager(
             override fun onSetSuccess() {
                 remoteDescriptionSet = true
                 flushPendingIceCandidates(pc)
-                // Re-apply bitrate cap once remote SDP is negotiated
                 val isScreen = currentMode == "screen"
-                applyVideoBitrateCap(
-                    currentVideoSender,
-                    if (isScreen) SCREEN_MAX_BITRATE_BPS else CAMERA_MAX_BITRATE_BPS,
-                    if (isScreen) SCREEN_FPS else CAMERA_FPS
-                )
+                if (currentMode == "camera" || isScreen) {
+                    applyVideoBitrateCap(
+                        currentVideoSender,
+                        if (isScreen) SCREEN_MAX_BITRATE_BPS else CAMERA_MAX_BITRATE_BPS,
+                        if (isScreen) SCREEN_FPS else CAMERA_FPS
+                    )
+                }
             }
             override fun onCreateFailure(err: String?) {}
             override fun onSetFailure(err: String?) {
@@ -439,60 +327,64 @@ class WebRtcManager(
         }
     }
 
-    /**
-     * Stops the active WebRTC PeerConnection, camera, and mic tracks cleanly.
-     * Intentionally KEEPS the active ScreenCapturerAndroid / MediaProjection alive in standby
-     * so restarting Screen Mirroring does NOT re-prompt on Android 14/15/16!
-     */
     @Synchronized
     fun stop() {
-        remoteDescriptionSet = false
-        pendingIceCandidates.clear()
-        val wasMode = currentMode
-        currentMode = null
-
-        // Detach track from RtpSender cleanly before closing PeerConnection
+        isStopping = true
         try {
-            currentVideoSender?.setTrack(null, false)
-        } catch (_: Exception) {
-        }
-        currentVideoSender = null
+            remoteDescriptionSet = false
+            pendingIceCandidates.clear()
+            currentMode = null
+            currentVideoSender = null
 
-        // Pause/dispose only the screen VideoTrack (do NOT stop ScreenCapturerAndroid!)
-        try {
-            screenVideoTrack?.setEnabled(false)
-            screenVideoTrack?.dispose()
-        } catch (_: Exception) {
-        }
-        screenVideoTrack = null
+            try {
+                videoCapturer?.stopCapture()
+            } catch (_: Exception) {
+            }
+            try {
+                videoCapturer?.dispose()
+            } catch (_: Exception) {
+            }
+            videoCapturer = null
 
-        // Fully clean up camera resources
-        disposeCameraOnly()
+            try {
+                surfaceTextureHelper?.dispose()
+            } catch (_: Exception) {
+            }
+            surfaceTextureHelper = null
 
-        // Fully clean up audio resources
-        try {
-            audioTrack?.setEnabled(false)
-            audioTrack?.dispose()
-        } catch (_: Exception) {
-        }
-        audioTrack = null
+            try {
+                videoTrack?.setEnabled(false)
+                videoTrack?.dispose()
+            } catch (_: Exception) {
+            }
+            videoTrack = null
 
-        try {
-            audioSource?.dispose()
-        } catch (_: Exception) {
-        }
-        audioSource = null
+            try {
+                videoSource?.dispose()
+            } catch (_: Exception) {
+            }
+            videoSource = null
 
-        // Close and dispose PeerConnection
-        try {
-            peerConnection?.close()
-            peerConnection?.dispose()
-        } catch (_: Exception) {
-        }
-        peerConnection = null
+            try {
+                audioTrack?.setEnabled(false)
+                audioTrack?.dispose()
+            } catch (_: Exception) {
+            }
+            audioTrack = null
 
-        // Only dispose factory & eglBase when no reusable MediaProjection capturer is held alive
-        if (!isScreenSessionAlive) {
+            try {
+                audioSource?.dispose()
+            } catch (_: Exception) {
+            }
+            audioSource = null
+
+            try {
+                peerConnection?.close()
+                peerConnection?.dispose()
+            } catch (_: Exception) {
+            }
+            peerConnection = null
+
             try {
                 factory?.dispose()
             } catch (_: Exception) {
@@ -504,113 +396,14 @@ class WebRtcManager(
             } catch (_: Exception) {
             }
             eglBase = null
-        }
-        if (wasMode != null) {
-            Log.d(TAG, "Stopped WebRTC session (was=$wasMode, screenAlive=$isScreenSessionAlive)")
-        }
-    }
-
-    private fun disposeCameraOnly() {
-        try {
-            cameraCapturer?.stopCapture()
-        } catch (_: Exception) {
-        }
-        try {
-            cameraCapturer?.dispose()
-        } catch (_: Exception) {
-        }
-        cameraCapturer = null
-
-        try {
-            cameraSurfaceHelper?.dispose()
-        } catch (_: Exception) {
-        }
-        cameraSurfaceHelper = null
-
-        try {
-            cameraVideoTrack?.setEnabled(false)
-            cameraVideoTrack?.dispose()
-        } catch (_: Exception) {
-        }
-        cameraVideoTrack = null
-
-        try {
-            cameraVideoSource?.dispose()
-        } catch (_: Exception) {
-        }
-        cameraVideoSource = null
-    }
-
-    private fun handleSystemProjectionStop() {
-        val wasScreenActive: Boolean
-        synchronized(this) {
-            wasScreenActive = currentMode == "screen"
-            teardownScreenCapturer()
-            MediaProjectionHolder.clear()
-        }
-        onScreenSessionChanged(false)
-        if (wasScreenActive) {
-            stop()
-        }
-        onStatusChange(
-            "idle",
-            null,
-            null,
-            "Screen sharing stopped or expired — tap 'Send Prompt to Phone' to re-authorize."
-        )
-    }
-
-    /**
-     * Explicit revocation called only when parent/user taps "Revoke Screen Sharing" on the phone.
-     */
-    @Synchronized
-    fun releaseScreenSession() {
-        teardownScreenCapturer()
-        onScreenSessionChanged(false)
-        if (currentMode == "screen") {
-            stop()
+        } finally {
+            isStopping = false
         }
     }
 
-    /**
-     * Full teardown called on Service destroy / unpair. Stops MediaProjection completely.
-     */
     @Synchronized
     fun release() {
-        teardownScreenCapturer()
         stop()
-    }
-
-    private fun teardownScreenCapturer() {
-        isScreenSessionAlive = false
-        try {
-            screenVideoTrack?.setEnabled(false)
-            screenVideoTrack?.dispose()
-        } catch (_: Exception) {
-        }
-        screenVideoTrack = null
-
-        try {
-            screenCapturer?.stopCapture()
-        } catch (_: Exception) {
-        }
-        try {
-            screenCapturer?.dispose()
-        } catch (_: Exception) {
-        }
-        screenCapturer = null
-
-        try {
-            screenSurfaceHelper?.dispose()
-        } catch (_: Exception) {
-        }
-        screenSurfaceHelper = null
-
-        try {
-            screenVideoSource?.dispose()
-        } catch (_: Exception) {
-        }
-        screenVideoSource = null
     }
 
     private fun applyVideoBitrateCap(sender: RtpSender?, maxBitrateBps: Int, maxFps: Int) {
@@ -697,11 +490,16 @@ class WebRtcManager(
                         onStatusChange("live", mode, if (mode == "camera") currentFacing else null, label)
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
-                        onStatusChange("error", currentMode, null, "WebRTC connection failed even via TURN relay. Try restarting the stream.")
+                        onStatusChange(
+                            "error",
+                            currentMode,
+                            null,
+                            "WebRTC connection failed even via TURN relay. Try restarting the stream."
+                        )
                     }
                     PeerConnection.PeerConnectionState.DISCONNECTED,
                     PeerConnection.PeerConnectionState.CLOSED -> {
-                        if (currentMode != null) {
+                        if (currentMode != null && !isStopping) {
                             onStatusChange("idle", null, null, "Stream ended.")
                         }
                     }
