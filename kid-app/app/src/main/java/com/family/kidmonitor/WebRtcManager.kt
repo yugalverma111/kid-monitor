@@ -17,21 +17,22 @@ import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpSender
 import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
-import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Manages WebRTC PeerConnection, Camera/Mic/Screen capturers, ICE queuing, and
- * SDP/ICE signaling over our self-hosted Node.js WebSocket server (`ServerClient`).
- *
- * Fully cleans up tracks, capturers, VirtualDisplay, SurfaceTextureHelper, PeerConnection,
- * and PeerConnectionFactory on stop() so switching Camera <-> Mic <-> Screen never hangs.
+ * High-performance WebRTC manager tuned for 4G/5G + TURN relay on Samsung Galaxy S23 FE:
+ * - Camera: 640x480 @ 24 fps, bitrate capped 200kbps–700kbps (smooth over mobile data)
+ * - Screen Mirroring: 480x854 @ 20 fps, bitrate capped 200kbps–750kbps
+ * - Persistent ScreenCapturerAndroid: on Stop Stream we ONLY close/detach the PeerConnection
+ *   and VideoTrack instead of calling mediaProjection.stop(), so subsequent Screen Mirroring
+ *   sessions reuse the active Android 14/15/16 MediaProjection without re-prompting on the phone!
  */
 class WebRtcManager(
     private val context: Context,
@@ -42,14 +43,24 @@ class WebRtcManager(
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
 
-    private var videoCapturer: VideoCapturer? = null
+    // Disposable per-session camera & audio resources
     private var cameraCapturer: CameraVideoCapturer? = null
-    private var surfaceTextureHelper: SurfaceTextureHelper? = null
-    private var videoSource: VideoSource? = null
-    private var videoTrack: VideoTrack? = null
+    private var cameraSurfaceHelper: SurfaceTextureHelper? = null
+    private var cameraVideoSource: VideoSource? = null
+    private var cameraVideoTrack: VideoTrack? = null
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
 
+    // Persistent ScreenCapturerAndroid (kept alive across Stop/Start so Android 16 doesn't re-ask)
+    private var screenCapturer: ScreenCapturerAndroid? = null
+    private var screenSurfaceHelper: SurfaceTextureHelper? = null
+    private var screenVideoSource: VideoSource? = null
+    private var screenVideoTrack: VideoTrack? = null
+
+    @Volatile
+    private var isScreenSessionAlive: Boolean = false
+
+    private var currentVideoSender: RtpSender? = null
     private val pendingIceCandidates = CopyOnWriteArrayList<IceCandidate>()
 
     @Volatile
@@ -64,7 +75,12 @@ class WebRtcManager(
     @Volatile
     private var isFactoryInitialized = false
 
-    private fun createFreshFactory() {
+    fun hasReusableScreenSession(): Boolean =
+        isScreenSessionAlive && screenCapturer != null && screenVideoSource != null
+
+    private fun ensureFactory() {
+        if (factory != null && eglBase != null) return
+
         if (!isFactoryInitialized) {
             val initOptions = PeerConnectionFactory.InitializationOptions.builder(context)
                 .setEnableInternalTracer(false)
@@ -90,25 +106,26 @@ class WebRtcManager(
         stop()
         currentMode = "camera"
         currentFacing = if (facing.equals("front", ignoreCase = true)) "front" else "back"
-        onStatusChange("connecting", "camera", currentFacing, "Opening $currentFacing camera (640x480 @ 15fps)…")
+        onStatusChange("connecting", "camera", currentFacing, "Opening $currentFacing camera (640x480 @ ${CAMERA_FPS}fps)…")
 
         try {
-            createFreshFactory()
+            ensureFactory()
             createPeerConnection()
 
             val capturer = createCameraCapturer(currentFacing)
                 ?: throw IllegalStateException("No $currentFacing camera available on this device.")
             cameraCapturer = capturer
-            videoCapturer = capturer
 
             val eglContext = eglBase!!.eglBaseContext
-            surfaceTextureHelper = SurfaceTextureHelper.create("KidCamThread", eglContext)
-            videoSource = factory!!.createVideoSource(false)
-            capturer.initialize(surfaceTextureHelper, context, videoSource!!.capturerObserver)
-            capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, TARGET_FPS)
+            cameraSurfaceHelper = SurfaceTextureHelper.create("KidCamThread", eglContext)
+            cameraVideoSource = factory!!.createVideoSource(false)
+            capturer.initialize(cameraSurfaceHelper, context, cameraVideoSource!!.capturerObserver)
+            capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
 
-            videoTrack = factory!!.createVideoTrack("kid_video_track", videoSource)
-            peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
+            cameraVideoTrack = factory!!.createVideoTrack("kid_video_track", cameraVideoSource)
+            cameraVideoTrack?.setEnabled(true)
+            currentVideoSender = peerConnection?.addTrack(cameraVideoTrack, listOf("kid_stream"))
+            applyVideoBitrateCap(currentVideoSender, CAMERA_MAX_BITRATE_BPS, CAMERA_FPS)
 
             var audioWarning = ""
             if (includeAudio) {
@@ -120,7 +137,7 @@ class WebRtcManager(
                 }
             }
 
-            createAndSendOffer("camera", audioWarning)
+            createAndSendOffer("camera", audioWarning, CAMERA_MAX_BITRATE_BPS, CAMERA_FPS)
         } catch (se: SecurityException) {
             Log.e(TAG, "Camera SecurityException", se)
             stop()
@@ -128,7 +145,7 @@ class WebRtcManager(
                 "error",
                 null,
                 null,
-                "Camera blocked by Android while-in-use restriction (${se.message}). Open KidMonitor on the phone and try again."
+                "Camera blocked by Android while-in-use restriction (${se.message}). Open KidMonitor on phone and try again."
             )
         } catch (e: Exception) {
             Log.e(TAG, "startCamera failed", e)
@@ -167,7 +184,7 @@ class WebRtcManager(
         onStatusChange("connecting", "audio", null, "Opening microphone…")
 
         try {
-            createFreshFactory()
+            ensureFactory()
             createPeerConnection()
             attachAudioTrack()
             createAndSendOffer("audio")
@@ -178,7 +195,7 @@ class WebRtcManager(
                 "error",
                 null,
                 null,
-                "Microphone blocked by Android while-in-use restriction (${se.message}). Open KidMonitor on the phone and try again."
+                "Microphone blocked by Android while-in-use restriction (${se.message}). Open KidMonitor on phone and try again."
             )
         } catch (e: Exception) {
             Log.e(TAG, "startAudioOnly failed", e)
@@ -192,50 +209,70 @@ class WebRtcManager(
         }
     }
 
+    /**
+     * Reuses the existing ScreenCapturerAndroid/MediaProjection if already running (NO re-prompt!),
+     * otherwise initializes a new one from the authorized MediaProjection token.
+     */
     @Synchronized
-    fun startScreenMirror(projectionData: Intent) {
-        // Release any previous VirtualDisplay / capturer / factory cleanly first
+    fun startScreenMirror(projectionData: Intent?) {
+        // Close any previous PeerConnection / camera / audio WITHOUT stopping active MediaProjection
         stop()
         currentMode = "screen"
-        onStatusChange("connecting", "screen", null, "Starting screen mirroring (480x854 @ 15fps)…")
 
         try {
-            createFreshFactory()
+            ensureFactory()
             createPeerConnection()
 
-            val capturer = ScreenCapturerAndroid(
-                projectionData,
-                object : MediaProjection.Callback() {
-                    override fun onStop() {
-                        Log.i(TAG, "MediaProjection stopped by Android system.")
-                        MediaProjectionHolder.clear()
-                        stop()
-                        onStatusChange(
-                            "idle",
-                            null,
-                            null,
-                            "Screen permission expired — tap Authorize Screen Mirroring on phone."
-                        )
-                    }
+            if (!hasReusableScreenSession()) {
+                if (projectionData == null) {
+                    throw IllegalStateException("Screen permission expired — tap Authorize Screen Mirroring on phone.")
                 }
-            )
-            videoCapturer = capturer
+                onStatusChange("connecting", "screen", null, "Starting screen mirroring (${SCREEN_WIDTH}x${SCREEN_HEIGHT} @ ${SCREEN_FPS}fps)…")
 
-            val eglContext = eglBase!!.eglBaseContext
-            surfaceTextureHelper = SurfaceTextureHelper.create("KidScreenThread", eglContext)
-            videoSource = factory!!.createVideoSource(true)
-            capturer.initialize(surfaceTextureHelper, context, videoSource!!.capturerObserver)
-            capturer.startCapture(SCREEN_WIDTH, SCREEN_HEIGHT, TARGET_FPS)
+                val capturer = ScreenCapturerAndroid(
+                    projectionData,
+                    object : MediaProjection.Callback() {
+                        override fun onStop() {
+                            Log.i(TAG, "MediaProjection stopped by Android system.")
+                            teardownScreenCapturer()
+                            MediaProjectionHolder.clear()
+                            if (currentMode == "screen") {
+                                stop()
+                            }
+                            onStatusChange(
+                                "idle",
+                                null,
+                                null,
+                                "Screen permission expired — tap Authorize Screen Mirroring on phone."
+                            )
+                        }
+                    }
+                )
+                val eglContext = eglBase!!.eglBaseContext
+                val surfHelper = SurfaceTextureHelper.create("KidScreenThread", eglContext)
+                val source = factory!!.createVideoSource(true)
+                capturer.initialize(surfHelper, context, source.capturerObserver)
+                capturer.startCapture(SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_FPS)
 
-            videoTrack = factory!!.createVideoTrack("kid_screen_track", videoSource)
-            peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
+                screenCapturer = capturer
+                screenSurfaceHelper = surfHelper
+                screenVideoSource = source
+                isScreenSessionAlive = true
+                // Token is now held live inside ScreenCapturerAndroid — keep MediaProjectionHolder cleared only on onStop
+            } else {
+                onStatusChange("connecting", "screen", null, "Resuming screen mirroring (no prompt needed)…")
+            }
 
-            // Android 14–16 single-use token is now consumed; clear so next attempt asks clearly
-            MediaProjectionHolder.clear()
+            // Create a fresh track bound to the persistent screenVideoSource
+            screenVideoTrack = factory!!.createVideoTrack("kid_screen_track_${System.currentTimeMillis()}", screenVideoSource)
+            screenVideoTrack?.setEnabled(true)
+            currentVideoSender = peerConnection?.addTrack(screenVideoTrack, listOf("kid_stream"))
+            applyVideoBitrateCap(currentVideoSender, SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
 
-            createAndSendOffer("screen")
+            createAndSendOffer("screen", "", SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
         } catch (se: SecurityException) {
             Log.e(TAG, "Screen share SecurityException", se)
+            teardownScreenCapturer()
             MediaProjectionHolder.clear()
             stop()
             onStatusChange(
@@ -246,16 +283,18 @@ class WebRtcManager(
             )
         } catch (e: IllegalStateException) {
             Log.e(TAG, "Screen share IllegalStateException", e)
+            teardownScreenCapturer()
             MediaProjectionHolder.clear()
             stop()
             onStatusChange(
                 "error",
                 null,
                 null,
-                "Screen permission expired — tap Authorize Screen Mirroring on phone."
+                e.message ?: "Screen permission expired — tap Authorize Screen Mirroring on phone."
             )
         } catch (e: Exception) {
             Log.e(TAG, "startScreenMirror failed", e)
+            teardownScreenCapturer()
             MediaProjectionHolder.clear()
             stop()
             onStatusChange(
@@ -276,6 +315,13 @@ class WebRtcManager(
             override fun onSetSuccess() {
                 remoteDescriptionSet = true
                 flushPendingIceCandidates(pc)
+                // Re-apply bitrate cap once remote SDP is negotiated
+                val isScreen = currentMode == "screen"
+                applyVideoBitrateCap(
+                    currentVideoSender,
+                    if (isScreen) SCREEN_MAX_BITRATE_BPS else CAMERA_MAX_BITRATE_BPS,
+                    if (isScreen) SCREEN_FPS else CAMERA_FPS
+                )
             }
             override fun onCreateFailure(err: String?) {}
             override fun onSetFailure(err: String?) {
@@ -303,45 +349,56 @@ class WebRtcManager(
     }
 
     /**
-     * Thoroughly stops capture, releases VirtualDisplay/Camera/AudioRecord, tracks, sources,
-     * PeerConnection, PeerConnectionFactory, and EglBase so subsequent streams start cleanly.
+     * Stops the active WebRTC PeerConnection, camera, and mic tracks cleanly.
+     * Intentionally KEEPS the active ScreenCapturerAndroid / MediaProjection alive in standby
+     * so restarting Screen Mirroring does NOT re-prompt on Android 14/15/16!
      */
     @Synchronized
     fun stop() {
         remoteDescriptionSet = false
         pendingIceCandidates.clear()
         currentMode = null
+        currentVideoSender = null
 
+        // Pause/dispose only the screen VideoTrack (do NOT stop ScreenCapturerAndroid!)
         try {
-            videoCapturer?.stopCapture()
+            screenVideoTrack?.setEnabled(false)
+            screenVideoTrack?.dispose()
+        } catch (_: Exception) {
+        }
+        screenVideoTrack = null
+
+        // Fully clean up camera resources
+        try {
+            cameraCapturer?.stopCapture()
         } catch (_: Exception) {
         }
         try {
-            videoCapturer?.dispose()
+            cameraCapturer?.dispose()
         } catch (_: Exception) {
         }
-        videoCapturer = null
         cameraCapturer = null
 
         try {
-            surfaceTextureHelper?.dispose()
+            cameraSurfaceHelper?.dispose()
         } catch (_: Exception) {
         }
-        surfaceTextureHelper = null
+        cameraSurfaceHelper = null
 
         try {
-            videoTrack?.setEnabled(false)
-            videoTrack?.dispose()
+            cameraVideoTrack?.setEnabled(false)
+            cameraVideoTrack?.dispose()
         } catch (_: Exception) {
         }
-        videoTrack = null
+        cameraVideoTrack = null
 
         try {
-            videoSource?.dispose()
+            cameraVideoSource?.dispose()
         } catch (_: Exception) {
         }
-        videoSource = null
+        cameraVideoSource = null
 
+        // Fully clean up audio resources
         try {
             audioTrack?.setEnabled(false)
             audioTrack?.dispose()
@@ -355,6 +412,7 @@ class WebRtcManager(
         }
         audioSource = null
 
+        // Close and dispose PeerConnection
         try {
             peerConnection?.close()
             peerConnection?.dispose()
@@ -362,21 +420,77 @@ class WebRtcManager(
         }
         peerConnection = null
 
-        try {
-            factory?.dispose()
-        } catch (_: Exception) {
-        }
-        factory = null
+        // Only dispose factory & eglBase when no reusable MediaProjection capturer is held alive
+        if (!isScreenSessionAlive) {
+            try {
+                factory?.dispose()
+            } catch (_: Exception) {
+            }
+            factory = null
 
-        try {
-            eglBase?.release()
-        } catch (_: Exception) {
+            try {
+                eglBase?.release()
+            } catch (_: Exception) {
+            }
+            eglBase = null
         }
-        eglBase = null
     }
 
+    /**
+     * Full teardown called on Service destroy / unpair. Stops MediaProjection completely.
+     */
+    @Synchronized
     fun release() {
+        teardownScreenCapturer()
         stop()
+    }
+
+    private fun teardownScreenCapturer() {
+        isScreenSessionAlive = false
+        try {
+            screenVideoTrack?.setEnabled(false)
+            screenVideoTrack?.dispose()
+        } catch (_: Exception) {
+        }
+        screenVideoTrack = null
+
+        try {
+            screenCapturer?.stopCapture()
+        } catch (_: Exception) {
+        }
+        try {
+            screenCapturer?.dispose()
+        } catch (_: Exception) {
+        }
+        screenCapturer = null
+
+        try {
+            screenSurfaceHelper?.dispose()
+        } catch (_: Exception) {
+        }
+        screenSurfaceHelper = null
+
+        try {
+            screenVideoSource?.dispose()
+        } catch (_: Exception) {
+        }
+        screenVideoSource = null
+    }
+
+    private fun applyVideoBitrateCap(sender: RtpSender?, maxBitrateBps: Int, maxFps: Int) {
+        sender ?: return
+        try {
+            val params = sender.parameters ?: return
+            if (params.encodings.isEmpty()) return
+            for (enc in params.encodings) {
+                enc.minBitrateBps = MIN_VIDEO_BITRATE_BPS
+                enc.maxBitrateBps = maxBitrateBps
+                enc.maxFramerate = maxFps
+            }
+            sender.parameters = params
+        } catch (e: Exception) {
+            Log.w(TAG, "Bitrate cap skipped: ${e.message}")
+        }
     }
 
     private fun attachAudioTrack() {
@@ -391,11 +505,9 @@ class WebRtcManager(
         pendingIceCandidates.clear()
 
         val iceServers = listOf(
-            // Free public STUN servers (fast direct P2P when on same Wi-Fi)
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:openrelay.metered.ca:80").createIceServer(),
-            // Free public Metered OpenRelay TURN servers (NAT traversal across 4G/5G networks)
             PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
                 .setUsername("openrelayproject")
                 .setPassword("openrelayproject")
@@ -441,9 +553,9 @@ class WebRtcManager(
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         val mode = currentMode
                         val label = when (mode) {
-                            "camera" -> "Streaming $currentFacing camera (640x480 @ 15fps)"
+                            "camera" -> "Streaming $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${CAMERA_FPS}fps)"
                             "audio" -> "Streaming live audio"
-                            "screen" -> "Mirroring screen (480x854 @ 15fps)"
+                            "screen" -> "Mirroring screen (${SCREEN_WIDTH}x${SCREEN_HEIGHT} @ ${SCREEN_FPS}fps)"
                             else -> "Connected"
                         }
                         onStatusChange("live", mode, if (mode == "camera") currentFacing else null, label)
@@ -473,7 +585,12 @@ class WebRtcManager(
         })
     }
 
-    private fun createAndSendOffer(mode: String, extraSuffix: String = "") {
+    private fun createAndSendOffer(
+        mode: String,
+        extraSuffix: String = "",
+        maxBitrateBps: Int = CAMERA_MAX_BITRATE_BPS,
+        maxFps: Int = CAMERA_FPS
+    ) {
         val pc = peerConnection ?: return
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
@@ -483,7 +600,17 @@ class WebRtcManager(
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(desc: SessionDescription?) {
                 if (desc == null) return
-                pc.setLocalDescription(SimpleSdpObserver(), desc)
+                pc.setLocalDescription(object : SdpObserver {
+                    override fun onCreateSuccess(d: SessionDescription?) {}
+                    override fun onSetSuccess() {
+                        if (mode == "camera" || mode == "screen") {
+                            applyVideoBitrateCap(currentVideoSender, maxBitrateBps, maxFps)
+                        }
+                    }
+                    override fun onCreateFailure(err: String?) {}
+                    override fun onSetFailure(err: String?) {}
+                }, desc)
+
                 val offer = JSONObject().apply {
                     put("type", "webrtc_offer")
                     put("sdp", desc.description)
@@ -512,7 +639,6 @@ class WebRtcManager(
     private fun createCameraCapturer(facing: String): CameraVideoCapturer? {
         val wantFront = facing.equals("front", ignoreCase = true)
 
-        // Prefer Camera2Enumerator, fall back to Camera1Enumerator if Camera2 is unavailable
         try {
             if (Camera2Enumerator.isSupported(context)) {
                 val c2 = Camera2Enumerator(context)
@@ -539,19 +665,16 @@ class WebRtcManager(
         }
     }
 
-    private class SimpleSdpObserver : SdpObserver {
-        override fun onCreateSuccess(desc: SessionDescription?) {}
-        override fun onSetSuccess() {}
-        override fun onCreateFailure(err: String?) {}
-        override fun onSetFailure(err: String?) {}
-    }
-
     companion object {
         private const val TAG = "KidWebRtcManager"
-        private const val TARGET_FPS = 15
         private const val CAMERA_WIDTH = 640
         private const val CAMERA_HEIGHT = 480
+        private const val CAMERA_FPS = 24
         private const val SCREEN_WIDTH = 480
         private const val SCREEN_HEIGHT = 854
+        private const val SCREEN_FPS = 20
+        private const val MIN_VIDEO_BITRATE_BPS = 200_000
+        private const val CAMERA_MAX_BITRATE_BPS = 700_000
+        private const val SCREEN_MAX_BITRATE_BPS = 750_000
     }
 }

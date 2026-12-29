@@ -192,6 +192,14 @@ class LiveStreamService : Service() {
                 webRtcManager?.startAudioOnly()
             }
             "start_screen" -> {
+                val reusable = webRtcManager?.hasReusableScreenSession() == true
+                if (reusable) {
+                    acquireStreamWakeLock()
+                    // Keep existing MEDIA_PROJECTION foreground service alive; reuse live capturer!
+                    updateNotification("Resuming screen mirroring…")
+                    webRtcManager?.startScreenMirror(null)
+                    return
+                }
                 val token = MediaProjectionHolder.peekCopy()
                 if (token == null) {
                     pushStatus(
@@ -220,7 +228,13 @@ class LiveStreamService : Service() {
             "stop_stream" -> {
                 webRtcManager?.stop()
                 releaseStreamWakeLock()
-                startAsForeground(null, "Connected to local server")
+                // Keep MEDIA_PROJECTION FGS alive when a reusable screen session is in standby
+                // so Android 14–16 does NOT invalidate the projection or re-prompt next time!
+                if (webRtcManager?.hasReusableScreenSession() == true) {
+                    updateNotification("Screen mirroring standby (ready to resume)")
+                } else {
+                    startAsForeground(null, "Connected to local server")
+                }
                 pushStatus("idle", null, null, "Stream stopped.")
             }
             "ring_device" -> {

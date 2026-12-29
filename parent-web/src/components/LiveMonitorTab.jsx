@@ -327,7 +327,7 @@ export default function LiveMonitorTab({
             <span className="text-xs text-slate-500">{muted ? 'Muted' : `${Math.round(volume * 100)}%`}</span>
           </div>
           <span className="text-[11px] text-slate-400">
-            480x854 screen · 640x480 cam @ 15fps · STUN + TURN (4G/5G Ready)
+            480x854 screen (20fps) · 640x480 cam (24fps) · STUN + TURN
           </span>
         </div>
       </div>
@@ -361,7 +361,7 @@ export default function LiveMonitorTab({
           <div className="rounded-xl bg-sky-50 p-2.5 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400"><MonitorSmartphone className="h-5 w-5" /></div>
           <div>
             <p className="text-sm font-bold text-slate-900 dark:text-white">Screen Mirroring</p>
-            <p className="text-xs text-slate-500">480x854 @ 15fps</p>
+            <p className="text-xs text-slate-500">480x854 @ 20fps (reusable)</p>
           </div>
         </button>
       </div>
