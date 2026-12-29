@@ -82,6 +82,20 @@ class LiveStreamService : Service() {
             }
         }
 
+        override fun onDeleteMedia(mediaId: String, mediaType: String) {
+            serviceScope.launch {
+                val (ok, message) = GalleryHelper.deleteMedia(this@LiveStreamService, mediaId, mediaType)
+                ServerClient.pushMediaActionResult("delete_media", mediaId, ok, message)
+            }
+        }
+
+        override fun onRenameMedia(mediaId: String, mediaType: String, newName: String) {
+            serviceScope.launch {
+                val (ok, message) = GalleryHelper.renameMedia(this@LiveStreamService, mediaId, mediaType, newName)
+                ServerClient.pushMediaActionResult("rename_media", mediaId, ok, message)
+            }
+        }
+
         override fun onWebRtcAnswer(sdp: String) {
             serviceScope.launch { webRtcManager?.handleAnswer(sdp) }
         }

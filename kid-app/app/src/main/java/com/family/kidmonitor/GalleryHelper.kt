@@ -1,16 +1,21 @@
 package com.family.kidmonitor
 
 import android.Manifest
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.MediaScannerConnection
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.Size
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 object GalleryHelper {
 
@@ -165,6 +170,190 @@ object GalleryHelper {
             }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    fun hasAllFilesAccess(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    /**
+     * Silently deletes a photo or video from device storage + MediaStore and rescans Samsung Gallery.
+     */
+    fun deleteMedia(context: Context, mediaId: String, mediaType: String): Pair<Boolean, String> {
+        val rawId = mediaId.substringAfter("_").toLongOrNull()
+            ?: return false to "Invalid media ID: $mediaId"
+        val isVideo = mediaType == "video" || mediaId.startsWith("video_")
+        val collectionUri = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val contentUri = ContentUris.withAppendedId(collectionUri, rawId)
+
+        var filePath: String? = null
+        var displayName: String = mediaId
+        try {
+            val projection = arrayOf(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                @Suppress("DEPRECATION") MediaStore.MediaColumns.DATA
+            )
+            context.contentResolver.query(contentUri, projection, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    @Suppress("DEPRECATION")
+                    val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (nameIdx >= 0) displayName = c.getString(nameIdx) ?: displayName
+                    if (dataIdx >= 0) filePath = c.getString(dataIdx)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        var deletedFile = false
+        var deletedRow = 0
+        try {
+            if (!filePath.isNullOrBlank()) {
+                val f = File(filePath!!)
+                if (f.exists()) {
+                    deletedFile = f.delete()
+                }
+            }
+            deletedRow = context.contentResolver.delete(contentUri, null, null)
+            if (!filePath.isNullOrBlank()) {
+                MediaScannerConnection.scanFile(context, arrayOf(filePath), null, null)
+            }
+            return if (deletedFile || deletedRow > 0) {
+                true to "Deleted \"$displayName\" from S23 FE."
+            } else {
+                false to "File not found or already deleted on S23 FE."
+            }
+        } catch (e: SecurityException) {
+            val hint = if (!hasAllFilesAccess(context)) {
+                " Enable 'All Files Access (Delete/Rename)' in KidMonitor on the S23 FE."
+            } else {
+                ""
+            }
+            val msg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is RecoverableSecurityException) {
+                "Android requires All Files Access for silent deletion.$hint"
+            } else {
+                "Permission denied deleting \"$displayName\".$hint"
+            }
+            return false to msg
+        } catch (e: Exception) {
+            return false to "Delete failed: ${e.message ?: "unknown error"}"
+        }
+    }
+
+    /**
+     * Renames a photo or video on device storage (preserving extension if omitted) and rescans Samsung Gallery.
+     */
+    fun renameMedia(
+        context: Context,
+        mediaId: String,
+        mediaType: String,
+        rawNewName: String
+    ): Pair<Boolean, String> {
+        val rawId = mediaId.substringAfter("_").toLongOrNull()
+            ?: return false to "Invalid media ID: $mediaId"
+        val isVideo = mediaType == "video" || mediaId.startsWith("video_")
+        val collectionUri = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val contentUri = ContentUris.withAppendedId(collectionUri, rawId)
+
+        var oldName: String? = null
+        var oldPath: String? = null
+        try {
+            val projection = arrayOf(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                @Suppress("DEPRECATION") MediaStore.MediaColumns.DATA
+            )
+            context.contentResolver.query(contentUri, projection, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    @Suppress("DEPRECATION")
+                    val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (nameIdx >= 0) oldName = c.getString(nameIdx)
+                    if (dataIdx >= 0) oldPath = c.getString(dataIdx)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        val cleaned = rawNewName.trim()
+            .replace(Regex("[/\\\\:*?\"<>|]"), "_")
+            .trim('.')
+        if (cleaned.isBlank()) {
+            return false to "New file name cannot be empty."
+        }
+        val oldExt = oldName?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() && it.length <= 8 }
+        val finalName = if (oldExt != null && !cleaned.contains('.')) {
+            "$cleaned.$oldExt"
+        } else {
+            cleaned
+        }
+
+        try {
+            if (hasAllFilesAccess(context) && !oldPath.isNullOrBlank()) {
+                val oldFile = File(oldPath!!)
+                val parent = oldFile.parentFile
+                if (oldFile.exists() && parent != null) {
+                    val target = File(parent, finalName)
+                    if (target.absolutePath == oldFile.absolutePath) {
+                        return true to "Already named \"$finalName\"."
+                    }
+                    if (target.exists()) {
+                        return false to "A file named \"$finalName\" already exists on S23 FE."
+                    }
+                    if (oldFile.renameTo(target)) {
+                        try {
+                            val values = ContentValues().apply {
+                                put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
+                            }
+                            context.contentResolver.update(contentUri, values, null, null)
+                        } catch (_: Exception) {
+                        }
+                        MediaScannerConnection.scanFile(
+                            context,
+                            arrayOf(oldFile.absolutePath, target.absolutePath),
+                            null,
+                            null
+                        )
+                        return true to "Renamed to \"$finalName\" on S23 FE."
+                    }
+                }
+            }
+
+            // Fallback via ContentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
+            }
+            val updated = context.contentResolver.update(contentUri, values, null, null)
+            if (!oldPath.isNullOrBlank()) {
+                MediaScannerConnection.scanFile(context, arrayOf(oldPath), null, null)
+            }
+            return if (updated > 0) {
+                true to "Renamed to \"$finalName\" on S23 FE."
+            } else {
+                false to "Could not rename file on S23 FE."
+            }
+        } catch (e: SecurityException) {
+            val hint = if (!hasAllFilesAccess(context)) {
+                " Enable 'All Files Access (Delete/Rename)' in KidMonitor on the S23 FE."
+            } else {
+                ""
+            }
+            return false to "Permission denied renaming file.$hint"
+        } catch (e: Exception) {
+            return false to "Rename failed: ${e.message ?: "unknown error"}"
         }
     }
 

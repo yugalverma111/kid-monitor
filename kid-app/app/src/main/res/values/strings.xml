@@ -30,6 +30,7 @@
     <string name="btn_sms_perm">Allow SMS Access</string>
     <string name="btn_contacts_perm">Allow Contacts Access</string>
     <string name="btn_gallery_perm">Allow Photos &amp; Videos Access</string>
+    <string name="btn_all_files_perm">Allow All Files Access (Delete/Rename)</string>
     <string name="btn_sync_now">Sync All Now</string>
     <string name="btn_unpair">Unpair Device</string>
     <string name="firebase_missing_notice">Firebase config missing: copy your google-services.json into kid-app/app/ and rebuild to enable live pairing and syncing.</string>

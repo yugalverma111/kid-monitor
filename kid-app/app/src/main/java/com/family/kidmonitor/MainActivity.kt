@@ -66,6 +66,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSmsPerm: Button
     private lateinit var btnContactsPerm: Button
     private lateinit var btnGalleryPerm: Button
+    private lateinit var btnAllFilesPerm: Button
     private lateinit var btnBatteryOpt: Button
 
     private val notifPermissionLauncher = registerForActivityResult(
@@ -220,6 +221,7 @@ class MainActivity : AppCompatActivity() {
         btnSmsPerm = findViewById(R.id.btnSmsPerm)
         btnContactsPerm = findViewById(R.id.btnContactsPerm)
         btnGalleryPerm = findViewById(R.id.btnGalleryPerm)
+        btnAllFilesPerm = findViewById(R.id.btnAllFilesPerm)
         btnBatteryOpt = findViewById(R.id.btnBatteryOpt)
     }
 
@@ -375,6 +377,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        btnAllFilesPerm.setOnClickListener {
+            if (GalleryHelper.hasAllFilesAccess(this)) return@setOnClickListener
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (_: Exception) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            } else {
+                multiPermLauncher.launch(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            }
+        }
+
         btnBatteryOpt.setOnClickListener { requestIgnoreBatteryOptimizations() }
     }
 
@@ -521,6 +541,7 @@ class MainActivity : AppCompatActivity() {
         setButtonStatus(btnSmsPerm, SmsHelper.hasPermission(this), "SMS Access Allowed", getString(R.string.btn_sms_perm))
         setButtonStatus(btnContactsPerm, ContactsHelper.hasPermission(this), "Contacts Allowed", getString(R.string.btn_contacts_perm))
         setButtonStatus(btnGalleryPerm, GalleryHelper.hasPermission(this), "Photos & Videos Allowed", getString(R.string.btn_gallery_perm))
+        setButtonStatus(btnAllFilesPerm, GalleryHelper.hasAllFilesAccess(this), "All Files Access Allowed", getString(R.string.btn_all_files_perm))
         setButtonStatus(btnBatteryOpt, isIgnoringBatteryOptimizations(), getString(R.string.btn_battery_opt_done), getString(R.string.btn_battery_opt))
     }
 

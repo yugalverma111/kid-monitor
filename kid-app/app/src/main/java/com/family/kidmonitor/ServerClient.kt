@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.2"
+    private const val APP_VERSION = "6.3"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -51,6 +51,8 @@ object ServerClient {
         fun onCommand(action: String, facing: String) {}
         fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {}
         fun onFetchMedia(mediaId: String, mediaType: String) {}
+        fun onDeleteMedia(mediaId: String, mediaType: String) {}
+        fun onRenameMedia(mediaId: String, mediaType: String, newName: String) {}
         fun onWebRtcAnswer(sdp: String) {}
         fun onIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {}
         fun onUnpaired() {}
@@ -210,6 +212,21 @@ object ServerClient {
                         val mediaType = json.optString("mediaType", "image")
                         if (mediaId.isNotBlank()) {
                             listeners.forEach { it.onFetchMedia(mediaId, mediaType) }
+                        }
+                    }
+                    "delete_media" -> {
+                        val mediaId = json.optString("mediaId")
+                        val mediaType = json.optString("mediaType", "image")
+                        if (mediaId.isNotBlank()) {
+                            listeners.forEach { it.onDeleteMedia(mediaId, mediaType) }
+                        }
+                    }
+                    "rename_media" -> {
+                        val mediaId = json.optString("mediaId")
+                        val mediaType = json.optString("mediaType", "image")
+                        val newName = json.optString("newName", "")
+                        if (mediaId.isNotBlank() && newName.isNotBlank()) {
+                            listeners.forEach { it.onRenameMedia(mediaId, mediaType, newName) }
                         }
                     }
                     "start_auto_snapshot" -> {
@@ -843,6 +860,18 @@ object ServerClient {
             JSONObject().put("items", arr),
             onComplete
         )
+    }
+
+    fun pushMediaActionResult(action: String, mediaId: String, ok: Boolean, message: String) {
+        val wsPayload = JSONObject().apply {
+            put("type", "media_action_result")
+            put("action", action)
+            put("mediaId", mediaId)
+            put("ok", ok)
+            put("message", message)
+            put("timestamp", System.currentTimeMillis())
+        }
+        sendWsJson(wsPayload)
     }
 
     fun uploadFullMedia(

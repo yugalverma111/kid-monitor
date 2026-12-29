@@ -299,6 +299,7 @@ wss.on('connection', (ws, req) => {
           intervalSec: msg.intervalSec || null,
           mediaId: msg.mediaId || null,
           mediaType: msg.mediaType || null,
+          newName: msg.newName || null,
           timestamp: Date.now(),
         };
         broadcastToDevice(dev.id, payload);
@@ -355,7 +356,8 @@ wss.on('connection', (ws, req) => {
       if (
         msg.type === 'live_status' ||
         msg.type === 'webrtc_offer' ||
-        msg.type === 'ice_candidate'
+        msg.type === 'ice_candidate' ||
+        msg.type === 'media_action_result'
       ) {
         broadcastToUser(device.user_id, { ...msg, from: 'kid', deviceId });
       } else if (msg.type === 'notification_live') {
@@ -1244,12 +1246,94 @@ app.get('/api/devices/:deviceId/gallery', requireParent, (req, res) => {
   const limit = Math.min(120, Math.max(1, Number(req.query.limit || 60)));
   const rows = db
     .prepare(
-      `SELECT media_id AS mediaId, name, media_type AS mediaType, mime_type AS mimeType,
+      `SELECT media_id AS mediaId, name, caption, media_type AS mediaType, mime_type AS mimeType,
               size_bytes AS sizeBytes, date_taken AS dateTaken, width, height, thumbnail_b64 AS thumbnailB64
        FROM gallery_items WHERE device_id = ? ORDER BY date_taken DESC LIMIT ?`
     )
     .all(dev.id, limit);
   res.json({ items: rows });
+});
+
+app.delete('/api/devices/:deviceId/gallery/:mediaId', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id, user_id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const mediaId = String(req.params.mediaId);
+  const existing = db
+    .prepare('SELECT media_type AS mediaType FROM gallery_items WHERE device_id = ? AND media_id = ?')
+    .get(dev.id, mediaId);
+  const mediaType = existing?.mediaType || (mediaId.startsWith('video_') ? 'video' : 'image');
+
+  db.prepare('DELETE FROM gallery_items WHERE device_id = ? AND media_id = ?').run(dev.id, mediaId);
+  fullMediaCache.delete(`${dev.id}:${mediaId}`);
+
+  // Send immediate delete_media command to the phone
+  broadcastToDevice(dev.id, {
+    type: 'command',
+    deviceId: dev.id,
+    action: 'delete_media',
+    mediaId,
+    mediaType,
+    timestamp: Date.now(),
+  });
+  broadcastToUser(dev.user_id, {
+    type: 'gallery_deleted',
+    deviceId: dev.id,
+    mediaId,
+  });
+  res.json({ ok: true, mediaId });
+});
+
+app.patch('/api/devices/:deviceId/gallery/:mediaId', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id, user_id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const mediaId = String(req.params.mediaId);
+  const existing = db
+    .prepare(
+      `SELECT media_id AS mediaId, name, caption, media_type AS mediaType, mime_type AS mimeType,
+              size_bytes AS sizeBytes, date_taken AS dateTaken, width, height, thumbnail_b64 AS thumbnailB64
+       FROM gallery_items WHERE device_id = ? AND media_id = ?`
+    )
+    .get(dev.id, mediaId);
+  if (!existing) return res.status(404).json({ error: 'Gallery item not found.' });
+
+  const newName =
+    typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim()
+      : existing.name;
+  const newCaption =
+    typeof req.body?.caption === 'string' ? req.body.caption.trim() : existing.caption || '';
+  const renameOnDevice = Boolean(req.body?.renameOnDevice);
+
+  db.prepare('UPDATE gallery_items SET name = ?, caption = ? WHERE device_id = ? AND media_id = ?').run(
+    newName,
+    newCaption,
+    dev.id,
+    mediaId
+  );
+
+  if (renameOnDevice && newName !== existing.name) {
+    broadcastToDevice(dev.id, {
+      type: 'command',
+      deviceId: dev.id,
+      action: 'rename_media',
+      mediaId,
+      mediaType: existing.mediaType,
+      newName,
+      timestamp: Date.now(),
+    });
+  }
+
+  const updated = { ...existing, name: newName, caption: newCaption };
+  broadcastToUser(dev.user_id, {
+    type: 'gallery_updated',
+    deviceId: dev.id,
+    item: updated,
+  });
+  res.json({ ok: true, item: updated });
 });
 
 app.post('/api/devices/:deviceId/gallery', requireDevice, (req, res) => {

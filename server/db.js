@@ -194,6 +194,7 @@ export function initSchema() {
       device_id TEXT NOT NULL,
       media_id TEXT NOT NULL,
       name TEXT,
+      caption TEXT,
       media_type TEXT NOT NULL,
       mime_type TEXT,
       size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -242,6 +243,13 @@ export function initSchema() {
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
   `);
+
+  // Safe migration for existing DBs missing gallery_items.caption
+  try {
+    db.exec('ALTER TABLE gallery_items ADD COLUMN caption TEXT;');
+  } catch {
+    // Column already exists
+  }
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_notifications_dev_ts ON notifications(device_id, timestamp DESC);
