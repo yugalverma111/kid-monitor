@@ -77,7 +77,7 @@ export default function LiveMonitorTab({
   const [connState, setConnState] = useState('idle');
   const [activeMode, setActiveMode] = useState(null);
   const [facing, setFacing] = useState('back');
-  const [cameraFps, setCameraFps] = useState(30);
+  const [cameraQuality, setCameraQuality] = useState('auto'); // 'auto' | '30' | '60'
   const [ringing, setRinging] = useState(false);
   const [statusMessage, setStatusMessage] = useState('Ready for live WebRTC streaming.');
   const [errorDetail, setErrorDetail] = useState('');
@@ -498,7 +498,7 @@ export default function LiveMonitorTab({
             <span className="text-xs text-slate-500">{muted ? 'Muted' : `${Math.round(volume * 100)}%`}</span>
           </div>
           <span className="text-[11px] text-slate-400">
-            720p screen (30fps) · 720p cam ({cameraFps}fps) · STUN + TURN
+            720p screen (30fps) · cam {cameraQuality === 'auto' ? 'Auto (480p@24fps adaptive)' : `720p@${cameraQuality}fps`} · STUN + TURN
           </span>
         </div>
       </div>
@@ -507,10 +507,16 @@ export default function LiveMonitorTab({
         <div className="flex flex-col justify-between gap-2 rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <button
             type="button"
-            onClick={() => sendCommand('start_camera', { facing, fps: cameraFps })}
+            onClick={() =>
+              sendCommand('start_camera', {
+                facing,
+                quality: cameraQuality,
+                fps: cameraQuality === '60' ? 60 : cameraQuality === '30' ? 30 : 24,
+              })
+            }
             className="flex flex-col items-start gap-2 text-left"
           >
-            <div className="flex w-full items-center justify-between">
+            <div className="flex w-full items-center justify-between gap-1">
               <div className="rounded-xl bg-indigo-50 p-2.5 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400">
                 <Camera className="h-5 w-5" />
               </div>
@@ -518,25 +524,33 @@ export default function LiveMonitorTab({
                 className="flex rounded-full bg-slate-100 p-0.5 text-[10px] font-bold dark:bg-slate-800"
                 onClick={(e) => e.stopPropagation()}
               >
-                {[30, 60].map((fps) => (
+                {[
+                  { id: 'auto', label: 'Auto' },
+                  { id: '30', label: '30fps' },
+                  { id: '60', label: '60fps' },
+                ].map((opt) => (
                   <button
-                    key={fps}
+                    key={opt.id}
                     type="button"
-                    onClick={() => setCameraFps(fps)}
+                    onClick={() => setCameraQuality(opt.id)}
                     className={`rounded-full px-2 py-0.5 transition ${
-                      cameraFps === fps
+                      cameraQuality === opt.id
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
-                    {fps}fps
+                    {opt.label}
                   </button>
                 ))}
               </div>
             </div>
             <div>
               <p className="text-sm font-bold text-slate-900 dark:text-white">Live Camera</p>
-              <p className="text-xs text-slate-500">720p · {facing} lens · {cameraFps}fps</p>
+              <p className="text-xs text-slate-500">
+                {cameraQuality === 'auto'
+                  ? `Auto (Recommended) · ${facing}`
+                  : `720p · ${facing} lens · ${cameraQuality}fps`}
+              </p>
             </div>
           </button>
         </div>

@@ -298,6 +298,7 @@ wss.on('connection', (ws, req) => {
           deviceId: dev.id,
           action: msg.action,
           facing: msg.facing || 'back',
+          quality: msg.quality || null,
           fps: msg.fps ? Number(msg.fps) : null,
           durationSec: msg.durationSec ? Number(msg.durationSec) : null,
           intervalSec: msg.intervalSec ? Number(msg.intervalSec) : null,
@@ -1225,14 +1226,48 @@ app.get('/api/devices/:deviceId/sms', requireParent, (req, res) => {
     .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
     .get(req.params.deviceId, req.user.id);
   if (!dev) return res.status(404).json({ error: 'Device not found.' });
-  const limit = Math.min(300, Math.max(1, Number(req.query.limit || 150)));
+
+  const limit = Math.max(1, Math.min(50000, Number(req.query.limit || 100)));
+  const offset = Math.max(0, Number(req.query.offset || 0));
+  const typeFilter = String(req.query.type || '').trim();
+  const q = String(req.query.q || '').trim().toLowerCase();
+
+  const whereParts = ['device_id = ?'];
+  const params = [dev.id];
+  if (typeFilter === 'Received' || typeFilter === 'Sent') {
+    whereParts.push('sms_type = ?');
+    params.push(typeFilter);
+  }
+  if (q) {
+    whereParts.push(
+      "(LOWER(COALESCE(contact_name, '')) LIKE ? OR LOWER(COALESCE(address, '')) LIKE ? OR LOWER(COALESCE(body, '')) LIKE ?)"
+    );
+    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  const whereSql = whereParts.join(' AND ');
+
+  const allTotal = db
+    .prepare('SELECT COUNT(*) AS cnt FROM sms_messages WHERE device_id = ?')
+    .get(dev.id).cnt;
+  const total = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM sms_messages WHERE ${whereSql}`)
+    .get(...params).cnt;
+
   const rows = db
     .prepare(
       `SELECT external_id AS id, address, contact_name AS contactName, body, sms_type AS smsType, timestamp
-       FROM sms_messages WHERE device_id = ? ORDER BY timestamp DESC LIMIT ?`
+       FROM sms_messages WHERE ${whereSql} ORDER BY timestamp DESC LIMIT ? OFFSET ?`
     )
-    .all(dev.id, limit);
-  res.json({ messages: rows });
+    .all(...params, limit, offset);
+
+  res.json({
+    messages: rows,
+    total,
+    allTotal,
+    hasMore: offset + rows.length < total,
+    limit,
+    offset,
+  });
 });
 
 app.post('/api/devices/:deviceId/sms', requireDevice, (req, res) => {
@@ -1246,29 +1281,41 @@ app.post('/api/devices/:deviceId/sms', requireDevice, (req, res) => {
   );
   let inserted = 0;
   let newestSms = null;
-  for (const item of list) {
-    const ts = Number(item?.timestamp || Date.now());
-    const address = String(item?.address || 'Unknown').trim();
-    const body = String(item?.body || '');
-    const extId = String(item?.id || `${address}_${ts}_${body.slice(0, 12)}`);
-    const contactName = String(item?.contactName || '').trim();
-    const smsType = String(item?.smsType || 'Received');
-    const info = insertStmt.run(req.device.id, extId, address, contactName, body, smsType, ts);
-    if (info.changes > 0) {
-      inserted += 1;
-      if (!newestSms || ts > newestSms.timestamp) {
-        newestSms = { id: extId, address, contactName, body, smsType, timestamp: ts };
+  db.exec('BEGIN');
+  try {
+    for (const item of list) {
+      const ts = Number(item?.timestamp || Date.now());
+      const address = String(item?.address || 'Unknown').trim();
+      const body = String(item?.body || '');
+      const extId = String(item?.id || `${address}_${ts}_${body.slice(0, 12)}`);
+      const contactName = String(item?.contactName || '').trim();
+      const smsType = String(item?.smsType || 'Received');
+      const info = insertStmt.run(req.device.id, extId, address, contactName, body, smsType, ts);
+      if (info.changes > 0) {
+        inserted += 1;
+        if (!newestSms || ts > newestSms.timestamp) {
+          newestSms = { id: extId, address, contactName, body, smsType, timestamp: ts };
+        }
       }
     }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    return res.status(500).json({ error: err?.message || 'Failed to save SMS messages.' });
   }
 
   if (inserted > 0) {
+    const total = db
+      .prepare('SELECT COUNT(*) AS cnt FROM sms_messages WHERE device_id = ?')
+      .get(req.device.id).cnt;
     broadcastToUser(req.device.user_id, {
       type: 'sms_updated',
       deviceId: req.device.id,
       added: inserted,
+      total,
     });
-    if ((hadExisting || req.body?.realtime === true) && newestSms) {
+    const isRecent = newestSms && Math.abs(Date.now() - newestSms.timestamp) <= 10 * 60 * 1000;
+    if ((req.body?.realtime === true || (hadExisting && isRecent)) && newestSms) {
       const label = newestSms.contactName || newestSms.address;
       const alertTitle = `${newestSms.smsType} SMS`;
       const alertMsg = `${label}: ${newestSms.body.slice(0, 120)}`;

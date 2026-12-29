@@ -23,9 +23,14 @@ object SmsHelper {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun collectRecentSms(context: Context, maxCount: Int = 100): List<SmsEntry> {
+    /**
+     * Collects ALL SMS messages (no artificial 100-message cap) with an in-memory
+     * contact name cache so full-history scans stay fast.
+     */
+    fun collectRecentSms(context: Context, maxCount: Int = Int.MAX_VALUE): List<SmsEntry> {
         if (!hasPermission(context)) return emptyList()
         val results = mutableListOf<SmsEntry>()
+        val nameCache = HashMap<String, String>()
         val projection = arrayOf(
             Telephony.Sms._ID,
             Telephony.Sms.ADDRESS,
@@ -54,7 +59,9 @@ object SmsHelper {
                     val typeInt = if (typeCol >= 0) cursor.getInt(typeCol) else Telephony.Sms.MESSAGE_TYPE_INBOX
                     val date = if (dateCol >= 0) cursor.getLong(dateCol) else System.currentTimeMillis()
                     val smsType = if (typeInt == Telephony.Sms.MESSAGE_TYPE_SENT) "Sent" else "Received"
-                    val contactName = lookupContactName(context, address)
+                    val contactName = nameCache.getOrPut(address) {
+                        lookupContactName(context, address)
+                    }
                     results.add(SmsEntry(id, address, contactName, body, smsType, date))
                 }
             }

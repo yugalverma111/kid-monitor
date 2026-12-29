@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.8"
+    private const val APP_VERSION = "6.9"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -48,7 +48,7 @@ object ServerClient {
     interface WsEventListener {
         fun onControlsUpdated(controls: DeviceControls) {}
         fun onGeofencesUpdated(geofences: List<GeofenceManager.GeofenceZone>) {}
-        fun onCommand(action: String, facing: String, fps: Int = 30) {}
+        fun onCommand(action: String, facing: String, fps: Int = 24, quality: String = "auto") {}
         fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {}
         fun onVideoClipCommand(enabled: Boolean, facing: String, durationSec: Int, intervalSec: Int) {}
         fun onRecordClipNow(facing: String, durationSec: Int) {}
@@ -257,9 +257,20 @@ object ServerClient {
                     }
                     else -> {
                         val facing = json.optString("facing", "back")
-                        val fps = json.optInt("fps", 30).let { if (it >= 50) 60 else 30 }
+                        val rawQuality = json.optString("quality", "").lowercase()
+                        val rawFps = json.optInt("fps", 0)
+                        val quality = when {
+                            rawQuality == "60" || rawFps >= 50 -> "60"
+                            rawQuality == "30" || rawFps in 25..49 -> "30"
+                            else -> "auto"
+                        }
+                        val fps = when (quality) {
+                            "60" -> 60
+                            "30" -> 30
+                            else -> 24
+                        }
                         if (action.isNotBlank()) {
-                            listeners.forEach { it.onCommand(action, facing, fps) }
+                            listeners.forEach { it.onCommand(action, facing, fps, quality) }
                         }
                     }
                 }
@@ -750,24 +761,39 @@ object ServerClient {
             onComplete?.invoke(false)
             return
         }
-        val arr = JSONArray()
-        for (m in messages) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", m.id)
-                    put("address", m.address)
-                    put("contactName", m.contactName)
-                    put("body", m.body)
-                    put("smsType", m.smsType)
-                    put("timestamp", m.timestamp)
-                }
-            )
+        // Upload sequentially in chunks of 200 so full SMS history syncs with zero payload limits
+        val chunks = messages.chunked(200)
+        val path = "/api/devices/${DevicePrefs(context).deviceId}/sms"
+        var allOk = true
+
+        fun sendNext(index: Int) {
+            if (index >= chunks.size) {
+                onComplete?.invoke(allOk)
+                return
+            }
+            val arr = JSONArray()
+            for (m in chunks[index]) {
+                arr.put(
+                    JSONObject().apply {
+                        put("id", m.id)
+                        put("address", m.address)
+                        put("contactName", m.contactName)
+                        put("body", m.body)
+                        put("smsType", m.smsType)
+                        put("timestamp", m.timestamp)
+                    }
+                )
+            }
+            val body = JSONObject().apply {
+                put("messages", arr)
+                put("realtime", realtime && index == 0)
+            }
+            postAuthed(context, path, body) { ok ->
+                if (!ok) allOk = false
+                sendNext(index + 1)
+            }
         }
-        val body = JSONObject().apply {
-            put("messages", arr)
-            put("realtime", realtime)
-        }
-        postAuthed(context, "/api/devices/${DevicePrefs(context).deviceId}/sms", body, onComplete)
+        sendNext(0)
     }
 
     fun syncContacts(

@@ -50,10 +50,10 @@ class LiveStreamService : Service() {
     private var autoClipActive: Boolean = false
 
     private val wsListener = object : ServerClient.WsEventListener {
-        override fun onCommand(action: String, facing: String, fps: Int) {
+        override fun onCommand(action: String, facing: String, fps: Int, quality: String) {
             serviceScope.launch {
                 try {
-                    handleCommand(action, facing, fps)
+                    handleCommand(action, facing, fps, quality)
                 } catch (t: Throwable) {
                     val errMsg = "Command '$action' failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
                     Log.e(TAG, errMsg, t)
@@ -309,7 +309,7 @@ class LiveStreamService : Service() {
         }
     }
 
-    private fun handleCommand(action: String, facing: String, fps: Int = 30) {
+    private fun handleCommand(action: String, facing: String, fps: Int = 24, quality: String = "auto") {
         when (action) {
             "sync_now" -> {
                 MonitorService.syncNow(this)
@@ -362,7 +362,12 @@ class LiveStreamService : Service() {
                     pushStatus("error", null, null, msg)
                     return
                 }
-                webRtcManager?.startCamera(facing = facing, includeAudio = includeAudio, requestedFps = fps)
+                webRtcManager?.startCamera(
+                    facing = facing,
+                    includeAudio = includeAudio,
+                    requestedFps = fps,
+                    qualityMode = quality
+                )
             }
             "start_ambient_mic" -> {
                 pushAmbientStatus("connecting", "Phone received ambient mic command — starting…", false)

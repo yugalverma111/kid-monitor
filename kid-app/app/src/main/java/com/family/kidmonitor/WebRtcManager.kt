@@ -17,6 +17,7 @@ import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpSender
 import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
@@ -64,7 +65,22 @@ class WebRtcManager(
     private var currentFacing: String = "back"
 
     @Volatile
-    private var activeFps: Int = CAMERA_DEFAULT_FPS
+    private var activeFps: Int = AUTO_CAMERA_FPS
+
+    @Volatile
+    private var activeWidth: Int = AUTO_CAMERA_WIDTH
+
+    @Volatile
+    private var activeHeight: Int = AUTO_CAMERA_HEIGHT
+
+    @Volatile
+    private var activeMinBitrateBps: Int = AUTO_MIN_BITRATE_BPS
+
+    @Volatile
+    private var activeMaxBitrateBps: Int = AUTO_MAX_BITRATE_BPS
+
+    @Volatile
+    private var activeQualityMode: String = "auto"
 
     @Volatile
     private var isFactoryInitialized = false
@@ -98,38 +114,70 @@ class WebRtcManager(
     }
 
     @Synchronized
-    fun startCamera(facing: String = "back", includeAudio: Boolean = false, requestedFps: Int = CAMERA_DEFAULT_FPS) {
+    fun startCamera(
+        facing: String = "back",
+        includeAudio: Boolean = false,
+        requestedFps: Int = AUTO_CAMERA_FPS,
+        qualityMode: String = "auto"
+    ) {
         stop()
         currentMode = "camera"
         currentFacing = if (facing.equals("front", ignoreCase = true)) "front" else "back"
-        val wantFps = if (requestedFps >= 50) 60 else 30
+        val normalizedQuality = when (qualityMode.lowercase()) {
+            "60" -> "60"
+            "30" -> "30"
+            else -> "auto"
+        }
+        activeQualityMode = normalizedQuality
+
+        if (normalizedQuality == "auto") {
+            activeWidth = AUTO_CAMERA_WIDTH
+            activeHeight = AUTO_CAMERA_HEIGHT
+            activeMinBitrateBps = AUTO_MIN_BITRATE_BPS
+            activeMaxBitrateBps = AUTO_MAX_BITRATE_BPS
+        } else {
+            activeWidth = HD_CAMERA_WIDTH
+            activeHeight = HD_CAMERA_HEIGHT
+            activeMinBitrateBps = HD_MIN_BITRATE_BPS
+            activeMaxBitrateBps = HD_MAX_BITRATE_BPS
+        }
+        val wantFps = when (normalizedQuality) {
+            "60" -> 60
+            "30" -> 30
+            else -> AUTO_CAMERA_FPS
+        }
 
         try {
             ensureFactory()
             createPeerConnection()
 
-            val (capturer, chosenFps) = createCameraCapturerWithFps(currentFacing, wantFps)
-                ?: throw IllegalStateException("No $currentFacing camera available on this device.")
+            val (capturer, chosenFps) = createCameraCapturerWithFps(
+                currentFacing,
+                activeWidth,
+                activeHeight,
+                wantFps
+            ) ?: throw IllegalStateException("No $currentFacing camera available on this device.")
             videoCapturer = capturer
             activeFps = chosenFps
 
+            val modeLabel = if (normalizedQuality == "auto") "Auto" else "${activeWidth}x${activeHeight}"
             onStatusChange(
                 "connecting",
                 "camera",
                 currentFacing,
-                "Opening $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${activeFps}fps)…"
+                "Opening $currentFacing camera ($modeLabel @ ${activeFps}fps)…"
             )
 
             val eglContext = eglBase!!.eglBaseContext
             surfaceTextureHelper = SurfaceTextureHelper.create("KidCamThread", eglContext)
             videoSource = factory!!.createVideoSource(false)
             capturer.initialize(surfaceTextureHelper, context, videoSource!!.capturerObserver)
-            capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, activeFps)
+            capturer.startCapture(activeWidth, activeHeight, activeFps)
 
             videoTrack = factory!!.createVideoTrack("kid_video_track_${System.currentTimeMillis()}", videoSource)
             videoTrack?.setEnabled(true)
             currentVideoSender = peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
-            applyVideoBitrateCap(currentVideoSender, CAMERA_MAX_BITRATE_BPS, activeFps)
+            applyVideoBitrateCap(currentVideoSender, activeMinBitrateBps, activeMaxBitrateBps, activeFps)
 
             var audioWarning = ""
             if (includeAudio) {
@@ -141,7 +189,7 @@ class WebRtcManager(
                 }
             }
 
-            createAndSendOffer("camera", audioWarning, CAMERA_MAX_BITRATE_BPS, activeFps)
+            createAndSendOffer("camera", audioWarning, activeMinBitrateBps, activeMaxBitrateBps, activeFps)
         } catch (se: SecurityException) {
             Log.e(TAG, "Camera SecurityException", se)
             stop()
@@ -176,7 +224,7 @@ class WebRtcManager(
                     "live",
                     "camera",
                     currentFacing,
-                    "Streaming $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${activeFps}fps)"
+                    "Streaming $currentFacing camera (${activeWidth}x${activeHeight} @ ${activeFps}fps${if (activeQualityMode == "auto") " · Auto" else ""})"
                 )
             }
 
@@ -276,9 +324,9 @@ class WebRtcManager(
             videoTrack = factory!!.createVideoTrack("kid_screen_track_${System.currentTimeMillis()}", videoSource)
             videoTrack?.setEnabled(true)
             currentVideoSender = peerConnection?.addTrack(videoTrack, listOf("kid_stream"))
-            applyVideoBitrateCap(currentVideoSender, SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
+            applyVideoBitrateCap(currentVideoSender, HD_MIN_BITRATE_BPS, SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
 
-            createAndSendOffer("screen", "", SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
+            createAndSendOffer("screen", "", HD_MIN_BITRATE_BPS, SCREEN_MAX_BITRATE_BPS, SCREEN_FPS)
         } catch (se: SecurityException) {
             Log.e(TAG, "Screen share SecurityException", se)
             MediaProjectionHolder.clear()
@@ -328,7 +376,8 @@ class WebRtcManager(
                 if (currentMode == "camera" || isScreen) {
                     applyVideoBitrateCap(
                         currentVideoSender,
-                        if (isScreen) SCREEN_MAX_BITRATE_BPS else CAMERA_MAX_BITRATE_BPS,
+                        if (isScreen) HD_MIN_BITRATE_BPS else activeMinBitrateBps,
+                        if (isScreen) SCREEN_MAX_BITRATE_BPS else activeMaxBitrateBps,
                         if (isScreen) SCREEN_FPS else activeFps
                     )
                 }
@@ -436,15 +485,23 @@ class WebRtcManager(
         eglBase = null
     }
 
-    private fun applyVideoBitrateCap(sender: RtpSender?, maxBitrateBps: Int, maxFps: Int) {
+    private fun applyVideoBitrateCap(
+        sender: RtpSender?,
+        minBitrateBps: Int,
+        maxBitrateBps: Int,
+        maxFps: Int
+    ) {
         sender ?: return
         try {
             val params = sender.parameters ?: return
+            // Drop resolution automatically instead of freezing/lagging when 4G/5G fluctuates
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             if (params.encodings.isEmpty()) return
             for (enc in params.encodings) {
-                enc.minBitrateBps = MIN_VIDEO_BITRATE_BPS
+                enc.minBitrateBps = minBitrateBps
                 enc.maxBitrateBps = maxBitrateBps
                 enc.maxFramerate = maxFps
+                enc.bitratePriority = 1.0
             }
             sender.parameters = params
         } catch (e: Exception) {
@@ -453,10 +510,27 @@ class WebRtcManager(
     }
 
     private fun attachAudioTrack() {
-        audioSource = factory!!.createAudioSource(MediaConstraints())
+        val constraints = MediaConstraints().apply {
+            optional.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+            optional.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+            optional.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+            optional.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+        }
+        audioSource = factory!!.createAudioSource(constraints)
         audioTrack = factory!!.createAudioTrack("kid_audio_track_${System.currentTimeMillis()}", audioSource)
         audioTrack?.setEnabled(true)
-        peerConnection?.addTrack(audioTrack, listOf("kid_stream"))
+        val audioSender = peerConnection?.addTrack(audioTrack, listOf("kid_stream"))
+        try {
+            val params = audioSender?.parameters
+            if (params != null && params.encodings.isNotEmpty()) {
+                for (enc in params.encodings) {
+                    enc.maxBitrateBps = 64_000
+                    enc.bitratePriority = 4.0 // Prioritize audio over video so speech never stutters
+                }
+                audioSender.parameters = params
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun createPeerConnection() {
@@ -512,8 +586,8 @@ class WebRtcManager(
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         val mode = currentMode
                         val label = when (mode) {
-                            "camera" -> "Streaming $currentFacing camera (${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${activeFps}fps)"
-                            "audio" -> "Streaming live audio"
+                            "camera" -> "Streaming $currentFacing camera (${activeWidth}x${activeHeight} @ ${activeFps}fps${if (activeQualityMode == "auto") " · Auto" else ""})"
+                            "audio" -> "Streaming live audio (Opus low-latency)"
                             "screen" -> {
                                 val (sw, sh) = computeScreenSize()
                                 "Mirroring screen (${sw}x${sh} @ ${SCREEN_FPS}fps)"
@@ -555,7 +629,8 @@ class WebRtcManager(
     private fun createAndSendOffer(
         mode: String,
         extraSuffix: String = "",
-        maxBitrateBps: Int = CAMERA_MAX_BITRATE_BPS,
+        minBitrateBps: Int = AUTO_MIN_BITRATE_BPS,
+        maxBitrateBps: Int = AUTO_MAX_BITRATE_BPS,
         maxFps: Int = activeFps
     ) {
         val pc = peerConnection ?: return
@@ -571,7 +646,7 @@ class WebRtcManager(
                     override fun onCreateSuccess(d: SessionDescription?) {}
                     override fun onSetSuccess() {
                         if (mode == "camera" || mode == "screen") {
-                            applyVideoBitrateCap(currentVideoSender, maxBitrateBps, maxFps)
+                            applyVideoBitrateCap(currentVideoSender, minBitrateBps, maxBitrateBps, maxFps)
                         }
                     }
                     override fun onCreateFailure(err: String?) {}
@@ -606,6 +681,8 @@ class WebRtcManager(
 
     private fun createCameraCapturerWithFps(
         facing: String,
+        targetWidth: Int,
+        targetHeight: Int,
         desiredFps: Int
     ): Pair<CameraVideoCapturer, Int>? {
         val wantFront = facing.equals("front", ignoreCase = true)
@@ -623,10 +700,14 @@ class WebRtcManager(
                         emptyList()
                     }
                     val supports60 = formats.any { f ->
-                        f.width >= CAMERA_WIDTH && f.height >= CAMERA_HEIGHT &&
+                        f.width >= targetWidth && f.height >= targetHeight &&
                             f.framerate.max >= 58000
                     }
-                    val chosenFps = if (desiredFps >= 50 && supports60) 60 else 30
+                    val chosenFps = when {
+                        desiredFps >= 50 && supports60 -> 60
+                        desiredFps <= 24 -> 24
+                        else -> 30
+                    }
                     c2.createCapturer(preferred, null)?.let { return it to chosenFps }
                 }
             }
@@ -639,7 +720,7 @@ class WebRtcManager(
             val preferred = c1.deviceNames.firstOrNull {
                 if (wantFront) c1.isFrontFacing(it) else c1.isBackFacing(it)
             } ?: c1.deviceNames.firstOrNull()
-            preferred?.let { c1.createCapturer(it, null) to 30 }
+            preferred?.let { c1.createCapturer(it, null) to desiredFps.coerceAtMost(30) }
         } catch (e: Exception) {
             Log.w(TAG, "Camera1Enumerator failed: ${e.message}")
             null
@@ -648,12 +729,17 @@ class WebRtcManager(
 
     companion object {
         private const val TAG = "KidWebRtcManager"
-        private const val CAMERA_WIDTH = 1280
-        private const val CAMERA_HEIGHT = 720
-        private const val CAMERA_DEFAULT_FPS = 30
+        private const val AUTO_CAMERA_WIDTH = 640
+        private const val AUTO_CAMERA_HEIGHT = 480
+        private const val AUTO_CAMERA_FPS = 24
+        private const val AUTO_MIN_BITRATE_BPS = 150_000
+        private const val AUTO_MAX_BITRATE_BPS = 500_000
+
+        private const val HD_CAMERA_WIDTH = 1280
+        private const val HD_CAMERA_HEIGHT = 720
         private const val SCREEN_FPS = 30
-        private const val MIN_VIDEO_BITRATE_BPS = 500_000
-        private const val CAMERA_MAX_BITRATE_BPS = 2_500_000
+        private const val HD_MIN_BITRATE_BPS = 500_000
+        private const val HD_MAX_BITRATE_BPS = 2_500_000
         private const val SCREEN_MAX_BITRATE_BPS = 3_000_000
     }
 }
