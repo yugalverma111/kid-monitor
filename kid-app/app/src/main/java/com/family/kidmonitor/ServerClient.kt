@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.9"
+    private const val APP_VERSION = "7.0"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -49,6 +49,7 @@ object ServerClient {
         fun onControlsUpdated(controls: DeviceControls) {}
         fun onGeofencesUpdated(geofences: List<GeofenceManager.GeofenceZone>) {}
         fun onCommand(action: String, facing: String, fps: Int = 24, quality: String = "auto") {}
+        fun onLiveLocationMode(enabled: Boolean) {}
         fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {}
         fun onVideoClipCommand(enabled: Boolean, facing: String, durationSec: Int, intervalSec: Int) {}
         fun onRecordClipNow(facing: String, durationSec: Int) {}
@@ -254,6 +255,12 @@ object ServerClient {
                         val facing = json.optString("facing", "back")
                         val durationSec = json.optInt("durationSec", 10).coerceIn(5, 60)
                         listeners.forEach { it.onRecordClipNow(facing, durationSec) }
+                    }
+                    "start_live_location" -> {
+                        listeners.forEach { it.onLiveLocationMode(true) }
+                    }
+                    "stop_live_location" -> {
+                        listeners.forEach { it.onLiveLocationMode(false) }
                     }
                     else -> {
                         val facing = json.optString("facing", "back")
@@ -484,6 +491,33 @@ object ServerClient {
         }
     }
 
+    fun pushLocationLive(
+        context: Context,
+        lat: Double,
+        lng: Double,
+        accuracy: Float,
+        speed: Float,
+        bearing: Float?,
+        heading: Float?,
+        timestampMillis: Long
+    ): Boolean {
+        val wsPayload = JSONObject().apply {
+            put("type", "location_update")
+            put("lat", lat)
+            put("lng", lng)
+            put("accuracy", accuracy.toDouble())
+            put("speed", speed.toDouble())
+            if (bearing != null) put("bearing", bearing.toDouble())
+            if (heading != null) put("heading", heading.toDouble())
+            put("timestamp", timestampMillis)
+        }
+        val sent = sendWsJson(wsPayload)
+        if (sent) {
+            DevicePrefs(context).lastLocationMillis = timestampMillis
+        }
+        return sent
+    }
+
     fun syncLocation(
         context: Context,
         lat: Double,
@@ -491,6 +525,8 @@ object ServerClient {
         accuracy: Float,
         speed: Float,
         timestampMillis: Long,
+        bearing: Float? = null,
+        heading: Float? = null,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
         val prefs = DevicePrefs(context)
@@ -499,6 +535,8 @@ object ServerClient {
             put("lng", lng)
             put("accuracy", accuracy.toDouble())
             put("speed", speed.toDouble())
+            if (bearing != null) put("bearing", bearing.toDouble())
+            if (heading != null) put("heading", heading.toDouble())
             put("locationTimestamp", timestampMillis)
         }
         postAuthed(context, "/api/devices/${prefs.deviceId}/location", body) { ok ->

@@ -76,6 +76,8 @@ export function initSchema() {
       lng REAL,
       accuracy REAL,
       speed REAL,
+      bearing REAL,
+      heading REAL,
       location_timestamp INTEGER,
       last_seen_millis INTEGER,
       paired_at INTEGER NOT NULL,
@@ -89,6 +91,8 @@ export function initSchema() {
       lng REAL NOT NULL,
       accuracy REAL,
       speed REAL,
+      bearing REAL,
+      heading REAL,
       timestamp INTEGER NOT NULL,
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
@@ -269,11 +273,20 @@ export function initSchema() {
     );
   `);
 
-  // Safe migration for existing DBs missing gallery_items.caption
-  try {
-    db.exec('ALTER TABLE gallery_items ADD COLUMN caption TEXT;');
-  } catch {
-    // Column already exists
+  // Safe migrations for existing DBs missing gallery_items.caption or bearing/heading columns
+  const migrations = [
+    'ALTER TABLE gallery_items ADD COLUMN caption TEXT;',
+    'ALTER TABLE devices ADD COLUMN bearing REAL;',
+    'ALTER TABLE devices ADD COLUMN heading REAL;',
+    'ALTER TABLE location_history ADD COLUMN bearing REAL;',
+    'ALTER TABLE location_history ADD COLUMN heading REAL;',
+  ];
+  for (const sql of migrations) {
+    try {
+      db.exec(sql);
+    } catch {
+      // Column already exists
+    }
   }
 
   db.exec(`
@@ -318,6 +331,8 @@ export function formatDeviceRow(row) {
     lng: row.lng,
     accuracy: row.accuracy,
     speed: row.speed,
+    bearing: row.bearing,
+    heading: row.heading,
     locationTimestamp: row.location_timestamp,
     lastSeenMillis: row.last_seen_millis,
     lastSeen: row.last_seen_millis,

@@ -45,6 +45,16 @@ class MonitorService : Service() {
     @Volatile
     private var isStarted = false
 
+    private val locationWsListener = object : ServerClient.WsEventListener {
+        override fun onLiveLocationMode(enabled: Boolean) {
+            handler.post {
+                if (prefs.isPaired) {
+                    locationTracker.setHighFrequency(enabled)
+                }
+            }
+        }
+    }
+
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
             if (!prefs.isPaired) {
@@ -146,9 +156,9 @@ class MonitorService : Service() {
         super.onCreate()
         prefs = DevicePrefs(this)
         geofenceManager = GeofenceManager(this)
-        locationTracker = LocationTracker(this) { location ->
+        locationTracker = LocationTracker(this) { location, compassHeading ->
             serviceScope.launch {
-                pushLocationUpdate(location)
+                pushLocationUpdate(location, compassHeading)
                 geofenceManager.evaluateLocation(location)
             }
         }
@@ -156,6 +166,7 @@ class MonitorService : Service() {
         startAsForeground(readBatteryInfo(null))
         registerBatteryReceiver()
         registerPhoneStateReceiver()
+        ServerClient.addWsListener(locationWsListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -249,6 +260,7 @@ class MonitorService : Service() {
         handler.removeCallbacks(installedAppsSyncRunnable)
         handler.removeCallbacks(callSmsSyncRunnable)
         handler.removeCallbacks(contactsGallerySyncRunnable)
+        ServerClient.removeWsListener(locationWsListener)
         geofenceManager.stopListening()
         locationTracker.stop()
         releaseWakeLock()
@@ -393,15 +405,35 @@ class MonitorService : Service() {
         }
     }
 
-    private fun pushLocationUpdate(location: Location) {
-        ServerClient.syncLocation(
+    private fun pushLocationUpdate(location: Location, compassHeading: Float? = null) {
+        val bearing = if (location.hasBearing()) location.bearing else null
+        val speed = if (location.hasSpeed()) location.speed else 0f
+        val ts = if (location.time > 0L) location.time else System.currentTimeMillis()
+        // Instant zero-lag WebSocket push when live tracking or WS is connected
+        val sentLive = ServerClient.pushLocationLive(
             context = this,
             lat = location.latitude,
             lng = location.longitude,
             accuracy = location.accuracy,
-            speed = if (location.hasSpeed()) location.speed else 0f,
-            timestampMillis = if (location.time > 0L) location.time else System.currentTimeMillis()
-        ) {
+            speed = speed,
+            bearing = bearing,
+            heading = compassHeading,
+            timestampMillis = ts
+        )
+        if (!sentLive) {
+            ServerClient.syncLocation(
+                context = this,
+                lat = location.latitude,
+                lng = location.longitude,
+                accuracy = location.accuracy,
+                speed = speed,
+                timestampMillis = ts,
+                bearing = bearing,
+                heading = compassHeading
+            ) {
+                notifyUiUpdated()
+            }
+        } else if (!locationTracker.isHighFrequency()) {
             notifyUiUpdated()
         }
     }

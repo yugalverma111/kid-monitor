@@ -487,7 +487,15 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
             )}
 
             {activeTab === 'location' && (
-              <LocationTab device={selectedDevice} now={now} demoMode={false} />
+              <LocationTab
+                device={selectedDevice}
+                now={now}
+                demoMode={false}
+                subscribeWs={subscribeWs}
+                sendWsMessage={sendWsMessage}
+                wsConnected={wsConnected}
+                refreshTick={refreshTick}
+              />
             )}
 
             {activeTab === 'notifications' && (

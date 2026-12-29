@@ -232,6 +232,19 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 const parentSockets = new Map();
 /** Map<deviceId, Set<WebSocket>> */
 const deviceSockets = new Map();
+/** Map<deviceId, { lat, lng, timestamp }> to throttle DB writes during 2-3s live GPS streaming */
+const lastSavedLocationMap = new Map();
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 
 function addSocket(map, key, ws) {
   if (!map.has(key)) map.set(key, new Set());
@@ -410,6 +423,50 @@ wss.on('connection', (ws, req) => {
         msg.type === 'media_action_result'
       ) {
         broadcastToUser(device.user_id, { ...msg, from: 'kid', deviceId });
+      } else if (msg.type === 'location_update') {
+        const lat = Number(msg.lat);
+        const lng = Number(msg.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+        const accuracy = Number.isFinite(Number(msg.accuracy)) ? Number(msg.accuracy) : null;
+        const speed = Number.isFinite(Number(msg.speed)) ? Number(msg.speed) : 0;
+        const bearing = Number.isFinite(Number(msg.bearing)) ? Number(msg.bearing) : null;
+        const heading = Number.isFinite(Number(msg.heading)) ? Number(msg.heading) : null;
+        const ts = Number.isFinite(Number(msg.timestamp)) ? Number(msg.timestamp) : Date.now();
+        const now = Date.now();
+
+        // Instant real-time relay to parent dashboard (smooth 2-3s moving marker!)
+        broadcastToUser(device.user_id, {
+          type: 'location_update',
+          deviceId,
+          lat,
+          lng,
+          accuracy,
+          speed,
+          bearing,
+          heading,
+          timestamp: ts,
+        });
+
+        db.prepare(
+          `UPDATE devices SET
+             lat = ?, lng = ?, accuracy = ?, speed = ?, bearing = ?, heading = ?,
+             location_timestamp = ?, online = 1, last_seen_millis = ?
+           WHERE id = ?`
+        ).run(lat, lng, accuracy, speed, bearing, heading, ts, now, deviceId);
+
+        // Throttle DB history writes slightly (every >=8s or >=10m move) so SQLite stays lean
+        const prev = lastSavedLocationMap.get(deviceId);
+        const shouldSave =
+          !prev ||
+          Math.abs(ts - prev.timestamp) >= 8000 ||
+          haversineMeters(prev.lat, prev.lng, lat, lng) >= 10;
+        if (shouldSave) {
+          db.prepare(
+            `INSERT INTO location_history (device_id, lat, lng, accuracy, speed, bearing, heading, timestamp)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(deviceId, lat, lng, accuracy, speed, bearing, heading, ts);
+          lastSavedLocationMap.set(deviceId, { lat, lng, timestamp: ts });
+        }
       } else if (msg.type === 'notification_live') {
         const ts = Number(msg.timestamp || Date.now());
         const pkg = String(msg.packageName || '');
@@ -751,6 +808,8 @@ app.post('/api/devices/:deviceId/location', requireDevice, (req, res) => {
   }
   const accuracy = Number.isFinite(Number(req.body?.accuracy)) ? Number(req.body.accuracy) : null;
   const speed = Number.isFinite(Number(req.body?.speed)) ? Number(req.body.speed) : 0;
+  const bearing = Number.isFinite(Number(req.body?.bearing)) ? Number(req.body.bearing) : null;
+  const heading = Number.isFinite(Number(req.body?.heading)) ? Number(req.body.heading) : null;
   const locTs = Number.isFinite(Number(req.body?.locationTimestamp))
     ? Number(req.body.locationTimestamp)
     : Date.now();
@@ -758,21 +817,93 @@ app.post('/api/devices/:deviceId/location', requireDevice, (req, res) => {
 
   db.prepare(
     `UPDATE devices SET
-       lat = ?, lng = ?, accuracy = ?, speed = ?, location_timestamp = ?,
-       online = 1, last_seen_millis = ?
+       lat = ?, lng = ?, accuracy = ?, speed = ?, bearing = ?, heading = ?,
+       location_timestamp = ?, online = 1, last_seen_millis = ?
      WHERE id = ?`
-  ).run(lat, lng, accuracy, speed, locTs, now, req.device.id);
+  ).run(lat, lng, accuracy, speed, bearing, heading, locTs, now, req.device.id);
 
   db.prepare(
-    `INSERT INTO location_history (device_id, lat, lng, accuracy, speed, timestamp)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(req.device.id, lat, lng, accuracy, speed, locTs);
+    `INSERT INTO location_history (device_id, lat, lng, accuracy, speed, bearing, heading, timestamp)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(req.device.id, lat, lng, accuracy, speed, bearing, heading, locTs);
+  lastSavedLocationMap.set(req.device.id, { lat, lng, timestamp: locTs });
 
   const updated = formatDeviceRow(
     db.prepare('SELECT * FROM devices WHERE id = ?').get(req.device.id)
   );
   broadcastToUser(req.device.user_id, { type: 'device_updated', device: updated });
   res.json({ ok: true });
+});
+
+app.get('/api/devices/:deviceId/location-history', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+
+  const dateStr = String(req.query.date || new Date().toISOString().slice(0, 10));
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return res.status(400).json({ error: 'Invalid date format. Use YYYY-MM-DD.' });
+  }
+  // Browser getTimezoneOffset() in minutes (e.g., -330 for IST +05:30)
+  const tzOffsetMin = Number.isFinite(Number(req.query.tzOffsetMin))
+    ? Number(req.query.tzOffsetMin)
+    : 0;
+  const [yr, mo, dy] = dateStr.split('-').map(Number);
+  const startUtcMs = Date.UTC(yr, mo - 1, dy, 0, 0, 0, 0) + tzOffsetMin * 60 * 1000;
+  const endUtcMs = startUtcMs + 24 * 60 * 60 * 1000;
+
+  const points = db
+    .prepare(
+      `SELECT id, lat, lng, accuracy, speed, bearing, heading, timestamp
+       FROM location_history
+       WHERE device_id = ? AND timestamp >= ? AND timestamp < ?
+       ORDER BY timestamp ASC`
+    )
+    .all(dev.id, startUtcMs, endUtcMs);
+
+  let totalDistanceMeters = 0;
+  for (let i = 1; i < points.length; i += 1) {
+    totalDistanceMeters += haversineMeters(
+      points[i - 1].lat,
+      points[i - 1].lng,
+      points[i].lat,
+      points[i].lng
+    );
+  }
+
+  // Detect stops: stayed within 40m radius for >= 3 minutes
+  const stops = [];
+  if (points.length >= 2) {
+    let clusterStart = 0;
+    for (let i = 1; i <= points.length; i += 1) {
+      const anchor = points[clusterStart];
+      const movedAway =
+        i === points.length ||
+        haversineMeters(anchor.lat, anchor.lng, points[i].lat, points[i].lng) > 40;
+      if (movedAway) {
+        const last = points[i - 1];
+        const durMin = Math.round((last.timestamp - anchor.timestamp) / 60000);
+        if (durMin >= 3) {
+          stops.push({
+            lat: anchor.lat,
+            lng: anchor.lng,
+            arrivalTs: anchor.timestamp,
+            departureTs: last.timestamp,
+            durationMin: durMin,
+          });
+        }
+        clusterStart = i;
+      }
+    }
+  }
+
+  res.json({
+    date: dateStr,
+    points,
+    stops,
+    totalDistanceMeters: Math.round(totalDistanceMeters),
+  });
 });
 
 // ---------------------------------------------------------------------------
