@@ -7,9 +7,13 @@ import {
   Phone,
   Search,
   Clock,
+  Play,
+  Download,
+  Volume2,
+  Calendar,
 } from 'lucide-react';
-import { apiRequest } from '../api';
-import { formatRelativeTime, formatTimestamp } from '../utils/formatters';
+import { apiRequest, getApiBase, getToken } from '../api';
+import { formatTimestamp } from '../utils/formatters';
 
 function formatCallDuration(sec) {
   const s = Math.max(0, Math.round(sec || 0));
@@ -50,17 +54,18 @@ function getCallBadge(type) {
   }
 }
 
-export default function CallsTab({ device, now, lastEvent }) {
+export default function CallsTab({ device, lastEvent, refreshTick }) {
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('ALL');
+  const [playingId, setPlayingId] = useState(null);
 
   async function fetchLogs() {
     if (!device?.id) return;
     try {
-      const data = await apiRequest(`/api/devices/${encodeURIComponent(device.id)}/call-logs?limit=200`);
+      const data = await apiRequest(`/api/devices/${encodeURIComponent(device.id)}/call-logs?limit=250`);
       setLogs(data.callLogs || []);
     } catch (err) {
       setError(err?.message || 'Unable to load call logs.');
@@ -73,7 +78,7 @@ export default function CallsTab({ device, now, lastEvent }) {
     setLoading(true);
     setError('');
     fetchLogs();
-  }, [device?.id]);
+  }, [device?.id, refreshTick]);
 
   useEffect(() => {
     if (lastEvent?.type === 'call_logs_updated' && lastEvent?.deviceId === device?.id) {
@@ -92,6 +97,11 @@ export default function CallsTab({ device, now, lastEvent }) {
       );
     });
   }, [logs, search, typeFilter]);
+
+  function getRecordingUrl(recId) {
+    const token = getToken();
+    return `${getApiBase()}/api/devices/${encodeURIComponent(device.id)}/call-recordings/${encodeURIComponent(recId)}/audio?token=${encodeURIComponent(token)}`;
+  }
 
   return (
     <div className="space-y-4">
@@ -143,44 +153,75 @@ export default function CallsTab({ device, now, lastEvent }) {
             No call logs yet
           </h3>
           <p className="mt-1 text-xs text-slate-500">
-            Grant <strong>Call Logs Access</strong> in KidMonitor v6.0 on the S23 FE and tap <strong>Sync All Now</strong>.
+            Grant <strong>Call Logs</strong> &amp; <strong>Phone State</strong> permissions in KidMonitor v6.1 on the S23 FE and click <strong>Refresh</strong>.
           </p>
         </div>
       ) : (
         <div className="overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-soft dark:border-slate-800 dark:bg-slate-900">
-          <div className="max-h-[540px] divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
+          <div className="max-h-[580px] divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
             {filtered.map((call) => {
               const { icon: Icon, cls } = getCallBadge(call.callType);
+              const hasRec = Boolean(call.recordingId);
+              const recUrl = hasRec ? getRecordingUrl(call.recordingId) : '';
+              const isPlaying = playingId === call.id;
+
               return (
-                <div key={call.id} className="flex items-center justify-between gap-3 px-5 py-3.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${cls}`}>
-                      <Icon className="h-4 w-4" />
-                    </span>
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
-                        {call.name || call.number || 'Unknown'}
-                      </p>
-                      <p className="truncate font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {call.number}
+                <div key={call.id} className="px-5 py-3.5 transition hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${cls}`}>
+                        <Icon className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                          {call.name || call.number || 'Unknown'}
+                        </p>
+                        <p className="truncate font-mono text-xs text-slate-500 dark:text-slate-400">
+                          {call.number}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col items-end gap-1 text-right">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${cls}`}>
+                          {call.callType}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          <Clock className="h-3 w-3 text-slate-400" />
+                          {formatCallDuration(call.durationSec)}
+                        </span>
+                      </div>
+                      <p className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        <Calendar className="h-3 w-3 text-slate-400" />
+                        {formatTimestamp(call.timestamp)}
                       </p>
                     </div>
                   </div>
 
-                  <div className="shrink-0 text-right">
-                    <div className="flex items-center justify-end gap-1.5">
-                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${cls}`}>
-                        {call.callType}
-                      </span>
-                      <span className="inline-flex items-center gap-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-                        <Clock className="h-3 w-3 text-slate-400" />
-                        {formatCallDuration(call.durationSec)}
-                      </span>
+                  {hasRec && (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 rounded-2xl bg-indigo-50/70 p-2.5 dark:bg-indigo-500/10">
+                      <button
+                        type="button"
+                        onClick={() => setPlayingId(isPlaying ? null : call.id)}
+                        className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                      >
+                        {isPlaying ? <Volume2 className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                        <span>{isPlaying ? 'Hide Player' : 'Play Recording'}</span>
+                      </button>
+                      <a
+                        href={recUrl}
+                        download={call.recordingFileName || `call_${call.id}.m4a`}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Download</span>
+                      </a>
+                      {isPlaying && (
+                        <audio controls autoPlay src={recUrl} className="mt-1 h-9 w-full sm:mt-0 sm:w-auto sm:flex-1" />
+                      )}
                     </div>
-                    <p className="mt-0.5 text-[11px] text-slate-400" title={formatTimestamp(call.timestamp)}>
-                      {formatRelativeTime(call.timestamp, now)}
-                    </p>
-                  </div>
+                  )}
                 </div>
               );
             })}

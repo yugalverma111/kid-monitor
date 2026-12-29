@@ -3,7 +3,7 @@ import { MessageSquare, Search, ArrowDownLeft, ArrowUpRight } from 'lucide-react
 import { apiRequest } from '../api';
 import { formatRelativeTime, formatTimestamp, getAppColor } from '../utils/formatters';
 
-export default function SmsTab({ device, now, lastEvent }) {
+export default function SmsTab({ device, now, lastEvent, refreshTick }) {
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -26,7 +26,7 @@ export default function SmsTab({ device, now, lastEvent }) {
     setLoading(true);
     setError('');
     fetchSms();
-  }, [device?.id]);
+  }, [device?.id, refreshTick]);
 
   useEffect(() => {
     if (lastEvent?.type === 'sms_updated' && lastEvent?.deviceId === device?.id) {

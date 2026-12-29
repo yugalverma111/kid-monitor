@@ -13,7 +13,7 @@ import {
 import { apiRequest } from '../api';
 import { formatRelativeTime, formatTimeOnly } from '../utils/formatters';
 
-export default function GeofencesTab({ device, now, lastEvent }) {
+export default function GeofencesTab({ device, now, lastEvent, refreshTick }) {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
   const layerGroupRef = useRef(null);
@@ -48,7 +48,7 @@ export default function GeofencesTab({ device, now, lastEvent }) {
     return () => {
       active = false;
     };
-  }, [device?.id]);
+  }, [device?.id, refreshTick]);
 
   useEffect(() => {
     if (lastEvent?.deviceId !== device?.id) return;

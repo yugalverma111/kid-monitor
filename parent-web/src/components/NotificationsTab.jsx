@@ -3,7 +3,7 @@ import { Bell, Search, Layers } from 'lucide-react';
 import { apiRequest } from '../api';
 import { formatRelativeTime, formatTimeOnly, getAppColor } from '../utils/formatters';
 
-export default function NotificationsTab({ device, now, lastEvent }) {
+export default function NotificationsTab({ device, now, lastEvent, refreshTick }) {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -29,7 +29,7 @@ export default function NotificationsTab({ device, now, lastEvent }) {
     return () => {
       active = false;
     };
-  }, [device?.id]);
+  }, [device?.id, refreshTick]);
 
   useEffect(() => {
     if (

@@ -6,6 +6,10 @@ import android.content.pm.PackageManager
 import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
 
+/**
+ * Collects ALL contacts on the device (no 500-contact limit).
+ * ServerClient uploads them in chunks of 400 so huge address books sync smoothly.
+ */
 object ContactsHelper {
 
     data class ContactEntry(
@@ -18,7 +22,7 @@ object ContactsHelper {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun collectContacts(context: Context, maxCount: Int = 500): List<ContactEntry> {
+    fun collectContacts(context: Context): List<ContactEntry> {
         if (!hasPermission(context)) return emptyList()
         val map = LinkedHashMap<String, Pair<String, MutableSet<String>>>()
         val projection = arrayOf(
@@ -47,7 +51,7 @@ object ContactsHelper {
                     val existing = map[id]
                     if (existing != null) {
                         existing.second.add(rawNum)
-                    } else if (map.size < maxCount) {
+                    } else {
                         map[id] = name to linkedSetOf(rawNum)
                     }
                 }

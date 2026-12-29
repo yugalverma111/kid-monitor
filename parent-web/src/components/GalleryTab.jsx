@@ -10,7 +10,7 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnected }) {
+export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnected, refreshTick }) {
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -35,7 +35,7 @@ export default function GalleryTab({ device, lastEvent, sendWsMessage, wsConnect
     setLoading(true);
     setError('');
     fetchGallery();
-  }, [device?.id]);
+  }, [device?.id, refreshTick]);
 
   useEffect(() => {
     if (!lastEvent || lastEvent.deviceId !== device?.id) return;

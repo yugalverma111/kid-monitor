@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.0"
+    private const val APP_VERSION = "6.1"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -49,6 +49,7 @@ object ServerClient {
         fun onControlsUpdated(controls: DeviceControls) {}
         fun onGeofencesUpdated(geofences: List<GeofenceManager.GeofenceZone>) {}
         fun onCommand(action: String, facing: String) {}
+        fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {}
         fun onFetchMedia(mediaId: String, mediaType: String) {}
         fun onWebRtcAnswer(sdp: String) {}
         fun onIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {}
@@ -192,16 +193,27 @@ object ServerClient {
             }
             "command" -> {
                 val action = json.optString("action")
-                if (action == "fetch_media") {
-                    val mediaId = json.optString("mediaId")
-                    val mediaType = json.optString("mediaType", "image")
-                    if (mediaId.isNotBlank()) {
-                        listeners.forEach { it.onFetchMedia(mediaId, mediaType) }
+                when (action) {
+                    "fetch_media" -> {
+                        val mediaId = json.optString("mediaId")
+                        val mediaType = json.optString("mediaType", "image")
+                        if (mediaId.isNotBlank()) {
+                            listeners.forEach { it.onFetchMedia(mediaId, mediaType) }
+                        }
                     }
-                } else {
-                    val facing = json.optString("facing", "back")
-                    if (action.isNotBlank()) {
-                        listeners.forEach { it.onCommand(action, facing) }
+                    "start_auto_snapshot" -> {
+                        val facing = json.optString("facing", "front")
+                        val intervalSec = json.optInt("intervalSec", 60).coerceAtLeast(10)
+                        listeners.forEach { it.onAutoSnapshotCommand(true, facing, intervalSec) }
+                    }
+                    "stop_auto_snapshot" -> {
+                        listeners.forEach { it.onAutoSnapshotCommand(false, "front", 60) }
+                    }
+                    else -> {
+                        val facing = json.optString("facing", "back")
+                        if (action.isNotBlank()) {
+                            listeners.forEach { it.onCommand(action, facing) }
+                        }
                     }
                 }
             }
@@ -643,24 +655,86 @@ object ServerClient {
             onComplete?.invoke(false)
             return
         }
-        val arr = JSONArray()
-        for (c in contacts) {
-            val phonesArr = JSONArray()
-            for (p in c.phones) phonesArr.put(p)
-            arr.put(
-                JSONObject().apply {
-                    put("id", c.id)
-                    put("name", c.name)
-                    put("phones", phonesArr)
-                }
-            )
+        // Upload in chunks of 400 so huge contact lists never hit payload limits
+        val chunks = contacts.chunked(400)
+        val path = "/api/devices/${DevicePrefs(context).deviceId}/contacts"
+        var remaining = chunks.size
+        var allOk = true
+        for (chunk in chunks) {
+            val arr = JSONArray()
+            for (c in chunk) {
+                val phonesArr = JSONArray()
+                for (p in c.phones) phonesArr.put(p)
+                arr.put(
+                    JSONObject().apply {
+                        put("id", c.id)
+                        put("name", c.name)
+                        put("phones", phonesArr)
+                    }
+                )
+            }
+            postAuthed(context, path, JSONObject().put("contacts", arr)) { ok ->
+                if (!ok) allOk = false
+                remaining -= 1
+                if (remaining == 0) onComplete?.invoke(allOk)
+            }
         }
-        postAuthed(
-            context,
-            "/api/devices/${DevicePrefs(context).deviceId}/contacts",
-            JSONObject().put("contacts", arr),
-            onComplete
-        )
+    }
+
+    fun uploadCallRecording(
+        context: Context,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+        recordedAt: Long,
+        durationSec: Int,
+        phoneHint: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val prefs = DevicePrefs(context)
+        val token = prefs.deviceToken
+        val base = prefs.serverUrl
+        if (!prefs.isPaired || token.isNullOrBlank() || base.isBlank()) {
+            onComplete?.invoke(false)
+            return
+        }
+        val req = Request.Builder()
+            .url("$base/api/devices/${prefs.deviceId}/call-recordings")
+            .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-File-Name", fileName)
+            .addHeader("X-Recorded-At", recordedAt.toString())
+            .addHeader("X-Duration-Sec", durationSec.toString())
+            .addHeader("X-Phone-Hint", phoneHint)
+            .post(bytes.toRequestBody(mimeType.toMediaType()))
+            .build()
+
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                onComplete?.invoke(false)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+                onComplete?.invoke(response.isSuccessful)
+            }
+        })
+    }
+
+    fun uploadSnapshot(
+        context: Context,
+        camera: String,
+        imageB64: String,
+        sizeBytes: Int,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        val body = JSONObject().apply {
+            put("camera", camera)
+            put("mimeType", "image/jpeg")
+            put("sizeBytes", sizeBytes)
+            put("imageB64", imageB64)
+            put("timestamp", System.currentTimeMillis())
+        }
+        postAuthed(context, "/api/devices/${DevicePrefs(context).deviceId}/snapshots", body, onComplete)
     }
 
     fun syncGallery(

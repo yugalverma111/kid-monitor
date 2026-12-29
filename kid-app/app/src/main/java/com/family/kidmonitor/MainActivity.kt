@@ -61,6 +61,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnScreenPerm: Button
     private lateinit var btnRevokeScreen: Button
     private lateinit var btnCallLogPerm: Button
+    private lateinit var btnPhoneStatePerm: Button
+    private lateinit var btnRecordingsPerm: Button
     private lateinit var btnSmsPerm: Button
     private lateinit var btnContactsPerm: Button
     private lateinit var btnGalleryPerm: Button
@@ -213,6 +215,8 @@ class MainActivity : AppCompatActivity() {
         btnScreenPerm = findViewById(R.id.btnScreenPerm)
         btnRevokeScreen = findViewById(R.id.btnRevokeScreen)
         btnCallLogPerm = findViewById(R.id.btnCallLogPerm)
+        btnPhoneStatePerm = findViewById(R.id.btnPhoneStatePerm)
+        btnRecordingsPerm = findViewById(R.id.btnRecordingsPerm)
         btnSmsPerm = findViewById(R.id.btnSmsPerm)
         btnContactsPerm = findViewById(R.id.btnContactsPerm)
         btnGalleryPerm = findViewById(R.id.btnGalleryPerm)
@@ -328,6 +332,22 @@ class MainActivity : AppCompatActivity() {
         btnCallLogPerm.setOnClickListener {
             if (!CallLogHelper.hasPermission(this)) {
                 multiPermLauncher.launch(arrayOf(Manifest.permission.READ_CALL_LOG))
+            }
+        }
+
+        btnPhoneStatePerm.setOnClickListener {
+            if (!hasRuntimePermission(Manifest.permission.READ_PHONE_STATE)) {
+                multiPermLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE))
+            }
+        }
+
+        btnRecordingsPerm.setOnClickListener {
+            if (!CallRecordingHelper.hasAudioPermission(this)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    multiPermLauncher.launch(arrayOf(Manifest.permission.READ_MEDIA_AUDIO))
+                } else {
+                    multiPermLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE))
+                }
             }
         }
 
@@ -496,6 +516,8 @@ class MainActivity : AppCompatActivity() {
         setButtonStatus(btnMicPerm, hasRuntimePermission(Manifest.permission.RECORD_AUDIO), "Microphone Permission Granted", getString(R.string.btn_mic_perm))
         setButtonStatus(btnScreenPerm, MediaProjectionHolder.hasToken(), "Screen Mirroring Authorized", getString(R.string.btn_screen_perm))
         setButtonStatus(btnCallLogPerm, CallLogHelper.hasPermission(this), "Call Logs Allowed", getString(R.string.btn_call_log_perm))
+        setButtonStatus(btnPhoneStatePerm, hasRuntimePermission(Manifest.permission.READ_PHONE_STATE), "Phone State Allowed", getString(R.string.btn_phone_state_perm))
+        setButtonStatus(btnRecordingsPerm, CallRecordingHelper.hasAudioPermission(this), "Call Recordings Allowed", getString(R.string.btn_recordings_perm))
         setButtonStatus(btnSmsPerm, SmsHelper.hasPermission(this), "SMS Access Allowed", getString(R.string.btn_sms_perm))
         setButtonStatus(btnContactsPerm, ContactsHelper.hasPermission(this), "Contacts Allowed", getString(R.string.btn_contacts_perm))
         setButtonStatus(btnGalleryPerm, GalleryHelper.hasPermission(this), "Photos & Videos Allowed", getString(R.string.btn_gallery_perm))

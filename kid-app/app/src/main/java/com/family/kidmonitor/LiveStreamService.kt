@@ -10,7 +10,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -38,10 +40,38 @@ class LiveStreamService : Service() {
     private var webRtcManager: WebRtcManager? = null
     private var streamWakeLock: PowerManager.WakeLock? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val snapshotHandler = Handler(Looper.getMainLooper())
+    private var snapshotFacing: String = "front"
+    private var snapshotIntervalMs: Long = 60_000L
+    private var autoSnapshotActive: Boolean = false
+
+    private val autoSnapshotRunnable = object : Runnable {
+        override fun run() {
+            if (!autoSnapshotActive || !prefs.isPaired) return
+            serviceScope.launch {
+                SnapshotCapturer.captureSingle(this@LiveStreamService, snapshotFacing) { ok, msg ->
+                    pushStatus(if (ok) "idle" else "error", null, null, msg)
+                }
+            }
+            snapshotHandler.postDelayed(this, snapshotIntervalMs)
+        }
+    }
 
     private val wsListener = object : ServerClient.WsEventListener {
         override fun onCommand(action: String, facing: String) {
             serviceScope.launch { handleCommand(action, facing) }
+        }
+
+        override fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {
+            snapshotHandler.post {
+                snapshotHandler.removeCallbacks(autoSnapshotRunnable)
+                autoSnapshotActive = enabled
+                snapshotFacing = facing
+                snapshotIntervalMs = (intervalSec.coerceAtLeast(10) * 1000L)
+                if (enabled) {
+                    snapshotHandler.post(autoSnapshotRunnable)
+                }
+            }
         }
 
         override fun onFetchMedia(mediaId: String, mediaType: String) {
@@ -137,6 +167,8 @@ class LiveStreamService : Service() {
     }
 
     override fun onDestroy() {
+        autoSnapshotActive = false
+        snapshotHandler.removeCallbacks(autoSnapshotRunnable)
         ServerClient.removeWsListener(wsListener)
         ringAlarmHelper.stop()
         webRtcManager?.release()
@@ -158,6 +190,9 @@ class LiveStreamService : Service() {
 
     private fun handleCommand(action: String, facing: String) {
         when (action) {
+            "sync_now" -> {
+                MonitorService.syncNow(this)
+            }
             "start_camera" -> {
                 if (!hasPermission(Manifest.permission.CAMERA)) {
                     pushStatus("error", null, null, "Camera permission not granted on S23 FE.")

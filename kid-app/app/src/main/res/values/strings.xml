@@ -25,6 +25,8 @@
     <string name="btn_screen_perm">Authorize Screen Mirroring</string>
     <string name="btn_revoke_screen">Revoke Screen Sharing</string>
     <string name="btn_call_log_perm">Allow Call Logs Access</string>
+    <string name="btn_phone_state_perm">Allow Phone State (Live Call Alerts)</string>
+    <string name="btn_recordings_perm">Allow Call Recordings Access</string>
     <string name="btn_sms_perm">Allow SMS Access</string>
     <string name="btn_contacts_perm">Allow Contacts Access</string>
     <string name="btn_gallery_perm">Allow Photos &amp; Videos Access</string>

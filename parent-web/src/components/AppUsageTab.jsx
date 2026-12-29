@@ -8,7 +8,7 @@ import {
   getTodayDateKey,
 } from '../utils/formatters';
 
-export default function AppUsageTab({ device, now, lastEvent }) {
+export default function AppUsageTab({ device, now, lastEvent, refreshTick }) {
   const [dateKey, setDateKey] = useState(getTodayDateKey());
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -32,7 +32,7 @@ export default function AppUsageTab({ device, now, lastEvent }) {
     return () => {
       active = false;
     };
-  }, [device?.id, dateKey]);
+  }, [device?.id, dateKey, refreshTick]);
 
   useEffect(() => {
     if (

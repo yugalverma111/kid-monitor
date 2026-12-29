@@ -186,7 +186,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Monitoring Active · v6.0"
+                android:text="Monitoring Active · v6.1"
                 android:textColor="@color/km_text_primary"
                 android:textSize="18sp"
                 android:textStyle="bold" />
@@ -458,6 +458,30 @@
                 android:layout_marginTop="8dp"
                 android:background="@drawable/bg_button_secondary"
                 android:text="@string/btn_call_log_perm"
+                android:textAllCaps="false"
+                android:textColor="@color/km_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnPhoneStatePerm"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_button_secondary"
+                android:text="@string/btn_phone_state_perm"
+                android:textAllCaps="false"
+                android:textColor="@color/km_text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnRecordingsPerm"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_button_secondary"
+                android:text="@string/btn_recordings_perm"
                 android:textAllCaps="false"
                 android:textColor="@color/km_text_primary"
                 android:textSize="13sp"

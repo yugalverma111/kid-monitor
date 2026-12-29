@@ -9,12 +9,14 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   db,
   DB_PATH,
+  RECORDINGS_DIR,
   initSchema,
   hashPassword,
   verifyPassword,
   formatDeviceRow,
   getControlsForDevice,
   getGeofencesForDevice,
+  getSnapshotConfigForDevice,
   safeJsonParse,
 } from './db.js';
 
@@ -212,6 +214,7 @@ wss.on('connection', (ws, req) => {
           deviceId: dev.id,
           action: msg.action,
           facing: msg.facing || 'back',
+          intervalSec: msg.intervalSec || null,
           mediaId: msg.mediaId || null,
           mediaType: msg.mediaType || null,
           timestamp: Date.now(),
@@ -837,11 +840,17 @@ app.get('/api/devices/:deviceId/call-logs', requireParent, (req, res) => {
     .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
     .get(req.params.deviceId, req.user.id);
   if (!dev) return res.status(404).json({ error: 'Device not found.' });
-  const limit = Math.min(300, Math.max(1, Number(req.query.limit || 150)));
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit || 200)));
   const rows = db
     .prepare(
-      `SELECT external_id AS id, name, number, call_type AS callType, duration_sec AS durationSec, timestamp
-       FROM call_logs WHERE device_id = ? ORDER BY timestamp DESC LIMIT ?`
+      `SELECT c.external_id AS id, c.name, c.number, c.call_type AS callType,
+              c.duration_sec AS durationSec, c.timestamp,
+              r.id AS recordingId, r.file_name AS recordingFileName, r.mime_type AS recordingMimeType
+       FROM call_logs c
+       LEFT JOIN call_recordings r
+         ON r.device_id = c.device_id AND r.call_external_id = c.external_id
+       WHERE c.device_id = ?
+       ORDER BY c.timestamp DESC LIMIT ?`
     )
     .all(dev.id, limit);
   res.json({ callLogs: rows });
@@ -889,6 +898,22 @@ app.post('/api/devices/:deviceId/call-logs', requireDevice, (req, res) => {
           `INSERT INTO alerts (device_id, type, title, message, timestamp) VALUES (?, 'new_call', ?, ?, ?)`
         )
         .run(req.device.id, alertTitle, alertMsg, newestCall.timestamp);
+      db.prepare(
+        `INSERT INTO notifications (device_id, package_name, app_name, title, text, timestamp)
+         VALUES (?, 'com.android.phone', 'Phone Call', ?, ?, ?)`
+      ).run(req.device.id, alertTitle, alertMsg, newestCall.timestamp);
+      broadcastToUser(req.device.user_id, {
+        type: 'notification_added',
+        deviceId: req.device.id,
+        notification: {
+          id: `call_${newestCall.id}`,
+          packageName: 'com.android.phone',
+          appName: 'Phone Call',
+          title: alertTitle,
+          text: alertMsg,
+          timestamp: newestCall.timestamp,
+        },
+      });
       broadcastToUser(req.device.user_id, {
         type: 'alert_added',
         deviceId: req.device.id,
@@ -1116,6 +1141,227 @@ app.get('/api/devices/:deviceId/gallery/:mediaId/full', (req, res) => {
   res.setHeader('Content-Type', cached.mimeType);
   res.setHeader('Cache-Control', 'private, max-age=300');
   res.send(cached.buffer);
+});
+
+// ---------------------------------------------------------------------------
+// v6.1: Call Recordings Upload & Audio Streaming
+// ---------------------------------------------------------------------------
+app.post(
+  '/api/devices/:deviceId/call-recordings',
+  requireDevice,
+  express.raw({ type: '*/*', limit: '28mb' }),
+  (req, res) => {
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
+    if (buf.length === 0) return res.status(400).json({ error: 'Empty recording.' });
+
+    const fileName = String(req.headers['x-file-name'] || `call_${Date.now()}.m4a`)
+      .replace(/[^a-zA-Z0-9._-]/g, '_');
+    const mimeType = String(req.headers['content-type'] || 'audio/mp4');
+    const recordedAt = Number(req.headers['x-recorded-at'] || Date.now());
+    const durationSec = Math.max(0, Number(req.headers['x-duration-sec'] || 0));
+    const phoneHint = String(req.headers['x-phone-hint'] || '').replace(/[^\d+]/g, '');
+
+    // Avoid duplicate uploads of the same filename for the same device
+    const dup = db
+      .prepare('SELECT id FROM call_recordings WHERE device_id = ? AND file_name = ?')
+      .get(req.device.id, fileName);
+    if (dup) return res.json({ ok: true, id: dup.id, duplicate: true });
+
+    const diskName = `${req.device.id}_${Date.now()}_${fileName}`;
+    const audioPath = path.join(RECORDINGS_DIR, diskName);
+    fs.writeFileSync(audioPath, buf);
+
+    // Try matching to the closest call log within ±10 minutes (preferring phoneHint match)
+    let matchedCallId = null;
+    const candidates = db
+      .prepare(
+        `SELECT external_id, number, timestamp, ABS(timestamp - ?) AS diff
+         FROM call_logs WHERE device_id = ? AND ABS(timestamp - ?) <= 600000
+         ORDER BY diff ASC LIMIT 10`
+      )
+      .all(recordedAt, req.device.id, recordedAt);
+
+    if (candidates.length > 0) {
+      if (phoneHint.length >= 6) {
+        const tail = phoneHint.slice(-6);
+        const byPhone = candidates.find((c) =>
+          String(c.number || '').replace(/\D/g, '').endsWith(tail)
+        );
+        matchedCallId = byPhone ? byPhone.external_id : candidates[0].external_id;
+      } else {
+        matchedCallId = candidates[0].external_id;
+      }
+    }
+
+    const result = db
+      .prepare(
+        `INSERT INTO call_recordings (device_id, call_external_id, file_name, mime_type, size_bytes, duration_sec, phone_hint, recorded_at, audio_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        req.device.id,
+        matchedCallId,
+        fileName,
+        mimeType,
+        buf.length,
+        durationSec,
+        phoneHint,
+        recordedAt,
+        audioPath
+      );
+
+    // Keep latest 40 recordings per device to protect disk space
+    const oldRows = db
+      .prepare(
+        `SELECT id, audio_path FROM call_recordings
+         WHERE device_id = ? ORDER BY recorded_at DESC LIMIT -1 OFFSET 40`
+      )
+      .all(req.device.id);
+    for (const old of oldRows) {
+      try {
+        if (fs.existsSync(old.audio_path)) fs.unlinkSync(old.audio_path);
+      } catch {
+        // Ignore
+      }
+      db.prepare('DELETE FROM call_recordings WHERE id = ?').run(old.id);
+    }
+
+    broadcastToUser(req.device.user_id, {
+      type: 'call_logs_updated',
+      deviceId: req.device.id,
+      recordingAdded: true,
+    });
+    res.status(201).json({ ok: true, id: Number(result.lastInsertRowid), matchedCallId });
+  }
+);
+
+app.get('/api/devices/:deviceId/call-recordings/:recId/audio', (req, res) => {
+  const token = extractBearerToken(req) || req.query.token;
+  const user = getUserByToken(token);
+  if (!user) return res.status(401).json({ error: 'Unauthorized.' });
+  const row = db
+    .prepare(
+      `SELECT r.audio_path, r.mime_type, r.file_name
+       FROM call_recordings r
+       JOIN devices d ON d.id = r.device_id
+       WHERE r.id = ? AND r.device_id = ? AND d.user_id = ?`
+    )
+    .get(Number(req.params.recId), req.params.deviceId, user.id);
+  if (!row || !fs.existsSync(row.audio_path)) {
+    return res.status(404).json({ error: 'Recording not found.' });
+  }
+  res.setHeader('Content-Type', row.mime_type || 'audio/mp4');
+  res.setHeader('Content-Disposition', `inline; filename="${row.file_name}"`);
+  fs.createReadStream(row.audio_path).pipe(res);
+});
+
+// ---------------------------------------------------------------------------
+// v6.1: Periodic Auto Snapshots
+// ---------------------------------------------------------------------------
+app.get('/api/devices/:deviceId/snapshots', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const limit = Math.min(120, Math.max(1, Number(req.query.limit || 60)));
+  const rows = db
+    .prepare(
+      `SELECT id, camera, mime_type AS mimeType, size_bytes AS sizeBytes, image_b64 AS imageB64, timestamp
+       FROM snapshots WHERE device_id = ? ORDER BY timestamp DESC LIMIT ?`
+    )
+    .all(dev.id, limit);
+  res.json({ snapshots: rows, config: getSnapshotConfigForDevice(dev.id) });
+});
+
+app.post('/api/devices/:deviceId/snapshots', requireDevice, (req, res) => {
+  const imageB64 = String(req.body?.imageB64 || '');
+  if (!imageB64) return res.status(400).json({ error: 'Missing imageB64.' });
+  const camera = String(req.body?.camera || 'front');
+  const mimeType = String(req.body?.mimeType || 'image/jpeg');
+  const sizeBytes = Math.max(0, Number(req.body?.sizeBytes || Math.floor(imageB64.length * 0.75)));
+  const timestamp = Number(req.body?.timestamp || Date.now());
+
+  const result = db
+    .prepare(
+      `INSERT INTO snapshots (device_id, camera, mime_type, size_bytes, image_b64, timestamp)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(req.device.id, camera, mimeType, sizeBytes, imageB64, timestamp);
+
+  // Prune beyond latest 120 snapshots per device
+  db.prepare(
+    `DELETE FROM snapshots WHERE device_id = ? AND id NOT IN (
+       SELECT id FROM snapshots WHERE device_id = ? ORDER BY timestamp DESC LIMIT 120
+     )`
+  ).run(req.device.id, req.device.id);
+
+  const snap = {
+    id: Number(result.lastInsertRowid),
+    camera,
+    mimeType,
+    sizeBytes,
+    imageB64,
+    timestamp,
+  };
+  broadcastToUser(req.device.user_id, {
+    type: 'snapshot_added',
+    deviceId: req.device.id,
+    snapshot: snap,
+  });
+  res.status(201).json({ ok: true, snapshot: snap });
+});
+
+app.put('/api/devices/:deviceId/snapshots/config', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id, user_id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  const enabled = Boolean(req.body?.enabled);
+  const camera = req.body?.camera === 'back' ? 'back' : 'front';
+  const intervalSec = Math.max(10, Math.min(3600, Math.round(Number(req.body?.intervalSec || 60))));
+  const now = Date.now();
+
+  db.prepare(
+    `INSERT INTO snapshot_config (device_id, enabled, camera, interval_sec, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(device_id) DO UPDATE SET
+       enabled = excluded.enabled,
+       camera = excluded.camera,
+       interval_sec = excluded.interval_sec,
+       updated_at = excluded.updated_at`
+  ).run(dev.id, enabled ? 1 : 0, camera, intervalSec, now);
+
+  const config = { enabled, camera, intervalSec, updatedAt: now };
+  broadcastToDevice(dev.id, {
+    type: 'command',
+    deviceId: dev.id,
+    action: enabled ? 'start_auto_snapshot' : 'stop_auto_snapshot',
+    facing: camera,
+    intervalSec,
+    timestamp: now,
+  });
+  res.json({ ok: true, config });
+});
+
+app.delete('/api/devices/:deviceId/snapshots/:snapId', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  db.prepare('DELETE FROM snapshots WHERE id = ? AND device_id = ?').run(
+    Number(req.params.snapId),
+    dev.id
+  );
+  res.json({ ok: true });
+});
+
+app.delete('/api/devices/:deviceId/snapshots', requireParent, (req, res) => {
+  const dev = db
+    .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+    .get(req.params.deviceId, req.user.id);
+  if (!dev) return res.status(404).json({ error: 'Device not found.' });
+  db.prepare('DELETE FROM snapshots WHERE device_id = ?').run(dev.id);
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------

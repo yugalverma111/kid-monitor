@@ -5,8 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+export const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+export const RECORDINGS_DIR = path.join(DATA_DIR, 'recordings');
 fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
 
 export const DB_PATH = path.join(DATA_DIR, 'kidmonitor.db');
 export const db = new DatabaseSync(DB_PATH);
@@ -155,7 +157,6 @@ export function initSchema() {
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
 
-    -- v6.0: Call Logs
     CREATE TABLE IF NOT EXISTS call_logs (
       device_id TEXT NOT NULL,
       external_id TEXT NOT NULL,
@@ -168,7 +169,6 @@ export function initSchema() {
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
 
-    -- v6.0: SMS Messages
     CREATE TABLE IF NOT EXISTS sms_messages (
       device_id TEXT NOT NULL,
       external_id TEXT NOT NULL,
@@ -181,7 +181,6 @@ export function initSchema() {
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
 
-    -- v6.0: Contacts
     CREATE TABLE IF NOT EXISTS contacts (
       device_id TEXT NOT NULL,
       external_id TEXT NOT NULL,
@@ -191,7 +190,6 @@ export function initSchema() {
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
 
-    -- v6.0: Remote Gallery metadata + small compressed JPEG thumbnails
     CREATE TABLE IF NOT EXISTS gallery_items (
       device_id TEXT NOT NULL,
       media_id TEXT NOT NULL,
@@ -206,6 +204,43 @@ export function initSchema() {
       PRIMARY KEY (device_id, media_id),
       FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
     );
+
+    -- v6.1: Call Recordings
+    CREATE TABLE IF NOT EXISTS call_recordings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_id TEXT NOT NULL,
+      call_external_id TEXT,
+      file_name TEXT NOT NULL,
+      mime_type TEXT,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      duration_sec INTEGER NOT NULL DEFAULT 0,
+      phone_hint TEXT,
+      recorded_at INTEGER NOT NULL,
+      audio_path TEXT NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    -- v6.1: Periodic Auto Snapshots
+    CREATE TABLE IF NOT EXISTS snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_id TEXT NOT NULL,
+      camera TEXT NOT NULL DEFAULT 'back',
+      mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      image_b64 TEXT NOT NULL,
+      timestamp INTEGER NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
+
+    -- v6.1: Auto-Snapshot Config per Device
+    CREATE TABLE IF NOT EXISTS snapshot_config (
+      device_id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      camera TEXT NOT NULL DEFAULT 'front',
+      interval_sec INTEGER NOT NULL DEFAULT 60,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+    );
   `);
 
   db.exec(`
@@ -215,6 +250,8 @@ export function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_call_logs_dev_ts ON call_logs(device_id, timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_sms_dev_ts ON sms_messages(device_id, timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_gallery_dev_ts ON gallery_items(device_id, date_taken DESC);
+    CREATE INDEX IF NOT EXISTS idx_recordings_dev_ts ON call_recordings(device_id, recorded_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_snapshots_dev_ts ON snapshots(device_id, timestamp DESC);
   `);
 
   const existingCount = db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
@@ -238,7 +275,7 @@ export function formatDeviceRow(row) {
     name: row.name,
     model: row.model || 'Android Device',
     androidVersion: row.android_version || '',
-    appVersion: row.app_version || '6.0',
+    appVersion: row.app_version || '6.1',
     online: Boolean(row.online),
     batteryLevel: row.battery_level,
     isCharging: Boolean(row.is_charging),
@@ -288,6 +325,19 @@ export function getGeofencesForDevice(deviceId) {
     active: Boolean(r.active),
     createdAt: r.created_at,
   }));
+}
+
+export function getSnapshotConfigForDevice(deviceId) {
+  const row = db.prepare('SELECT * FROM snapshot_config WHERE device_id = ?').get(deviceId);
+  if (!row) {
+    return { enabled: false, camera: 'front', intervalSec: 60, updatedAt: 0 };
+  }
+  return {
+    enabled: Boolean(row.enabled),
+    camera: row.camera || 'front',
+    intervalSec: Number(row.interval_sec || 60),
+    updatedAt: row.updated_at,
+  };
 }
 
 export function safeJsonParse(str, fallback) {

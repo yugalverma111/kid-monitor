@@ -21,7 +21,7 @@ const LIMIT_PRESETS = [
   { label: '4h', value: 240 },
 ];
 
-export default function ControlsTab({ device, lastEvent }) {
+export default function ControlsTab({ device, lastEvent, refreshTick }) {
   const [isLocked, setIsLocked] = useState(false);
   const [lockMessage, setLockMessage] = useState(DEFAULT_LOCK_MSG);
   const [dailyLimitMinutes, setDailyLimitMinutes] = useState(0);
@@ -61,7 +61,7 @@ export default function ControlsTab({ device, lastEvent }) {
     return () => {
       active = false;
     };
-  }, [device?.id]);
+  }, [device?.id, refreshTick]);
 
   useEffect(() => {
     if (lastEvent?.deviceId !== device?.id) return;

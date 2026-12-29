@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +104,36 @@ class MonitorService : Service() {
         }
     }
 
+    private var lastPhoneState: String = TelephonyManager.EXTRA_STATE_IDLE
+
+    private val phoneStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            if (!prefs.isPaired) return
+            val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+            @Suppress("DEPRECATION")
+            val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER).orEmpty()
+
+            if (state == TelephonyManager.EXTRA_STATE_RINGING && lastPhoneState != state) {
+                serviceScope.launch {
+                    val contact = if (number.isNotBlank()) SmsHelper.lookupContactName(this@MonitorService, number) else ""
+                    val who = if (contact.isNotBlank()) "$contact ($number)" else number.ifBlank { "Incoming call" }
+                    ServerClient.writeAlert(
+                        context = this@MonitorService,
+                        type = "new_call",
+                        title = "Incoming Call Ringing",
+                        message = who
+                    )
+                }
+            } else if (state == TelephonyManager.EXTRA_STATE_IDLE && lastPhoneState != TelephonyManager.EXTRA_STATE_IDLE) {
+                // Give Android ~1.8s to write the finished call row & Samsung call recording file
+                handler.postDelayed({ pushCallLogsAndSms() }, 1_800L)
+                handler.postDelayed({ pushCallRecordings() }, 3_500L)
+            }
+            lastPhoneState = state
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         prefs = DevicePrefs(this)
@@ -116,6 +147,7 @@ class MonitorService : Service() {
         acquireWakeLock()
         startAsForeground(readBatteryInfo(null))
         registerBatteryReceiver()
+        registerPhoneStateReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -217,6 +249,10 @@ class MonitorService : Service() {
             unregisterReceiver(batteryReceiver)
         } catch (_: IllegalArgumentException) {
         }
+        try {
+            unregisterReceiver(phoneStateReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
         if (prefs.isPaired) {
             ServiceRestartHelper.scheduleRestart(
                 context = applicationContext,
@@ -263,6 +299,18 @@ class MonitorService : Service() {
             registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(batteryReceiver, filter)
+        }
+    }
+
+    private fun registerPhoneStateReceiver() {
+        val filter = IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(phoneStateReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(phoneStateReceiver, filter)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -389,6 +437,13 @@ class MonitorService : Service() {
             if (sms.isNotEmpty()) {
                 ServerClient.syncSms(this@MonitorService, sms, realtime = false)
             }
+            CallRecordingHelper.scanAndUploadNew(this@MonitorService)
+        }
+    }
+
+    private fun pushCallRecordings() {
+        serviceScope.launch {
+            CallRecordingHelper.scanAndUploadNew(this@MonitorService)
         }
     }
 

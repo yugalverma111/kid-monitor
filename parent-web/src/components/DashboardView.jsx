@@ -16,10 +16,12 @@ import {
   MessageSquare,
   Users,
   Image,
+  Aperture,
 } from 'lucide-react';
 import { apiRequest, getToken, getWsUrl } from '../api';
 import { isDeviceOnline } from '../utils/formatters';
 import ThemeToggle from './ThemeToggle';
+import RefreshButton from './RefreshButton';
 import DeviceCard from './DeviceCard';
 import PairDeviceModal from './PairDeviceModal';
 import LocationTab from './LocationTab';
@@ -32,6 +34,7 @@ import CallsTab from './CallsTab';
 import SmsTab from './SmsTab';
 import ContactsTab from './ContactsTab';
 import GalleryTab from './GalleryTab';
+import SnapshotsTab from './SnapshotsTab';
 
 const TABS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -44,6 +47,7 @@ const TABS = [
   { id: 'usage', label: 'App Usage', icon: BarChart3 },
   { id: 'controls', label: 'Controls', icon: Lock },
   { id: 'geofences', label: 'Geofences', icon: Radar },
+  { id: 'snapshots', label: 'Snapshots', icon: Aperture },
   { id: 'live', label: 'Live Monitor', icon: Radio },
 ];
 
@@ -53,6 +57,8 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
   const [wsConnected, setWsConnected] = useState(false);
   const [lastEvent, setLastEvent] = useState(null);
   const [alertToast, setAlertToast] = useState(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
 
   function subscribeWs(handler) {
     wsListenersRef.current.add(handler);
@@ -181,6 +187,21 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
     return false;
   }
 
+  async function handleGlobalRefresh() {
+    setRefreshing(true);
+    if (selectedDeviceId) {
+      sendWsMessage({ type: 'command', deviceId: selectedDeviceId, action: 'sync_now' });
+    }
+    try {
+      const data = await apiRequest('/api/devices');
+      if (Array.isArray(data.devices)) setDevices(data.devices);
+    } catch {
+      // Ignore
+    }
+    setRefreshTick((t) => t + 1);
+    setTimeout(() => setRefreshing(false), 900);
+  }
+
   async function handleRemoveDevice(device) {
     if (!window.confirm(`Unlink "${device.name || device.id}" from your local server?`)) {
       return;
@@ -263,6 +284,9 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs font-medium">
+            {selectedDevice && (
+              <RefreshButton onClick={handleGlobalRefresh} refreshing={refreshing} />
+            )}
             <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-slate-700 shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
               <Smartphone className="h-3.5 w-3.5 text-indigo-500" />
               {devices.length} {devices.length === 1 ? 'device' : 'devices'}
@@ -424,19 +448,20 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
                 device={selectedDevice}
                 now={now}
                 lastEvent={lastEvent}
+                refreshTick={refreshTick}
               />
             )}
 
             {activeTab === 'calls' && (
-              <CallsTab device={selectedDevice} now={now} lastEvent={lastEvent} />
+              <CallsTab device={selectedDevice} now={now} lastEvent={lastEvent} refreshTick={refreshTick} />
             )}
 
             {activeTab === 'sms' && (
-              <SmsTab device={selectedDevice} now={now} lastEvent={lastEvent} />
+              <SmsTab device={selectedDevice} now={now} lastEvent={lastEvent} refreshTick={refreshTick} />
             )}
 
             {activeTab === 'contacts' && (
-              <ContactsTab device={selectedDevice} lastEvent={lastEvent} />
+              <ContactsTab device={selectedDevice} lastEvent={lastEvent} refreshTick={refreshTick} />
             )}
 
             {activeTab === 'gallery' && (
@@ -445,6 +470,7 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
                 lastEvent={lastEvent}
                 sendWsMessage={sendWsMessage}
                 wsConnected={wsConnected}
+                refreshTick={refreshTick}
               />
             )}
 
@@ -453,6 +479,7 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
                 device={selectedDevice}
                 now={now}
                 lastEvent={lastEvent}
+                refreshTick={refreshTick}
               />
             )}
 
@@ -460,6 +487,7 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
               <ControlsTab
                 device={selectedDevice}
                 lastEvent={lastEvent}
+                refreshTick={refreshTick}
               />
             )}
 
@@ -468,6 +496,15 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
                 device={selectedDevice}
                 now={now}
                 lastEvent={lastEvent}
+                refreshTick={refreshTick}
+              />
+            )}
+
+            {activeTab === 'snapshots' && (
+              <SnapshotsTab
+                device={selectedDevice}
+                lastEvent={lastEvent}
+                refreshTick={refreshTick}
               />
             )}
 

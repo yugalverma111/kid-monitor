@@ -3,7 +3,7 @@ import { Users, Search, Phone, Copy, Check } from 'lucide-react';
 import { apiRequest } from '../api';
 import { getAppColor } from '../utils/formatters';
 
-export default function ContactsTab({ device, lastEvent }) {
+export default function ContactsTab({ device, lastEvent, refreshTick }) {
   const [contacts, setContacts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -26,7 +26,7 @@ export default function ContactsTab({ device, lastEvent }) {
     setLoading(true);
     setError('');
     fetchContacts();
-  }, [device?.id]);
+  }, [device?.id, refreshTick]);
 
   useEffect(() => {
     if (lastEvent?.type === 'contacts_updated' && lastEvent?.deviceId === device?.id) {

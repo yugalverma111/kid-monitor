@@ -76,6 +76,10 @@ class DevicePrefs(context: Context) {
         get() = prefs.getInt(KEY_NOTIF_COUNT, 0)
         set(value) = prefs.edit().putInt(KEY_NOTIF_COUNT, value).apply()
 
+    var uploadedRecordings: Set<String>
+        get() = prefs.getStringSet(KEY_UPLOADED_RECORDINGS, emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_UPLOADED_RECORDINGS, value.take(200).toSet()).apply()
+
     var cachedBlockedApps: Set<String>
         get() = prefs.getStringSet(KEY_BLOCKED_APPS, emptySet())?.toSet() ?: emptySet()
         set(value) = prefs.edit().putStringSet(KEY_BLOCKED_APPS, value.toSet()).apply()
@@ -171,6 +175,7 @@ class DevicePrefs(context: Context) {
         private const val KEY_LAST_USAGE_DATE = "last_usage_date"
         private const val KEY_LAST_LIMIT_ALERT_DATE = "last_limit_alert_date"
         private const val KEY_NOTIF_COUNT = "captured_notif_count"
+        private const val KEY_UPLOADED_RECORDINGS = "uploaded_recordings"
         private const val KEY_BLOCKED_APPS = "cached_blocked_apps"
         private const val KEY_IS_LOCKED = "cached_is_locked"
         private const val KEY_LOCK_MESSAGE = "cached_lock_message"
