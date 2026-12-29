@@ -391,11 +391,31 @@ class WebRtcManager(
         pendingIceCandidates.clear()
 
         val iceServers = listOf(
+            // Free public STUN servers (fast direct P2P when on same Wi-Fi)
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
+            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:openrelay.metered.ca:80").createIceServer(),
+            // Free public Metered OpenRelay TURN servers (NAT traversal across 4G/5G networks)
+            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer(),
+            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer(),
+            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443?transport=tcp")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer(),
+            PeerConnection.IceServer.builder("turns:openrelay.metered.ca:443?transport=tcp")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer()
         )
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            iceTransportsType = PeerConnection.IceTransportsType.ALL
         }
 
         peerConnection = factory!!.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -429,7 +449,7 @@ class WebRtcManager(
                         onStatusChange("live", mode, if (mode == "camera") currentFacing else null, label)
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
-                        onStatusChange("error", currentMode, null, "WebRTC peer connection failed. Verify both devices are on the same Wi-Fi.")
+                        onStatusChange("error", currentMode, null, "WebRTC connection failed even via TURN relay. Try restarting the stream.")
                     }
                     PeerConnection.PeerConnectionState.DISCONNECTED,
                     PeerConnection.PeerConnectionState.CLOSED -> {

@@ -13,10 +13,24 @@ import {
   AlertCircle,
 } from 'lucide-react';
 
-const ICE_SERVERS = {
+const RTC_CONFIG = {
+  iceTransportPolicy: 'all',
   iceServers: [
+    // Free public STUN servers (fast direct P2P on same Wi-Fi)
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:openrelay.metered.ca:80' },
+    // Free public Metered OpenRelay TURN servers (NAT traversal over 4G/5G)
+    {
+      urls: [
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+        'turns:openrelay.metered.ca:443?transport=tcp',
+      ],
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
   ],
 };
 
@@ -99,7 +113,7 @@ export default function LiveMonitorTab({
           setActiveMode(evt.mode || null);
           setStatusMessage('Negotiating local WebRTC stream…');
 
-          const pc = new RTCPeerConnection(ICE_SERVERS);
+          const pc = new RTCPeerConnection(RTC_CONFIG);
           pcRef.current = pc;
 
           pc.onicecandidate = (iceEvt) => {
@@ -135,7 +149,7 @@ export default function LiveMonitorTab({
               setConnState('live');
               setErrorDetail('');
             } else if (pc.connectionState === 'failed') {
-              const msg = 'WebRTC connection failed. Ensure both devices are on the same Wi-Fi.';
+              const msg = 'WebRTC connection failed even via TURN relay. Try restarting the stream.';
               setConnState('error');
               setStatusMessage(msg);
               setErrorDetail(msg);
@@ -313,7 +327,7 @@ export default function LiveMonitorTab({
             <span className="text-xs text-slate-500">{muted ? 'Muted' : `${Math.round(volume * 100)}%`}</span>
           </div>
           <span className="text-[11px] text-slate-400">
-            480x854 screen · 640x480 cam @ 15fps · Sync ICE Queue
+            480x854 screen · 640x480 cam @ 15fps · STUN + TURN (4G/5G Ready)
           </span>
         </div>
       </div>
