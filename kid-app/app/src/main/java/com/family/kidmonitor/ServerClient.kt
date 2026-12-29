@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
 object ServerClient {
 
     private const val TAG = "KidServerClient"
-    private const val APP_VERSION = "6.1"
+    private const val APP_VERSION = "6.2"
     val DEFAULT_SERVER_URL: String = BuildConfig.DEFAULT_SERVER_URL.trim().trimEnd('/')
 
     fun isDefaultUrlConfigured(): Boolean =
@@ -56,11 +56,19 @@ object ServerClient {
         fun onUnpaired() {}
     }
 
+    // Fast client reserved for control/status/snapshot calls so big uploads never block them
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
+    // Separate client for heavy binary uploads (call recordings & full-resolution gallery items)
+    private val uploadClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val listeners = CopyOnWriteArraySet<WsEventListener>()
@@ -102,7 +110,10 @@ object ServerClient {
             .replaceFirst(Regex("^http://"), "ws://")
         val encodedToken = URLEncoder.encode(token, "UTF-8")
         val encodedId = URLEncoder.encode(prefs.deviceId, "UTF-8")
-        val url = "$wsBase/ws?role=device&deviceId=$encodedId&token=$encodedToken"
+        val encodedName = URLEncoder.encode(prefs.deviceName, "UTF-8")
+        val encodedModel = URLEncoder.encode(Build.MODEL, "UTF-8")
+        val encodedAndroid = URLEncoder.encode(Build.VERSION.RELEASE, "UTF-8")
+        val url = "$wsBase/ws?role=device&deviceId=$encodedId&token=$encodedToken&name=$encodedName&model=$encodedModel&androidVersion=$encodedAndroid&appVersion=$APP_VERSION"
 
         val request = Request.Builder().url(url).build()
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
@@ -361,6 +372,11 @@ object ServerClient {
         val req = Request.Builder()
             .url("$base$path")
             .addHeader("Authorization", "Bearer $token")
+            .addHeader("X-Device-Id", prefs.deviceId)
+            .addHeader("X-Device-Name", prefs.deviceName)
+            .addHeader("X-Device-Model", Build.MODEL)
+            .addHeader("X-Android-Version", Build.VERSION.RELEASE)
+            .addHeader("X-App-Version", APP_VERSION)
             .post(body.toString().toRequestBody(JSON_MEDIA))
             .build()
 
@@ -436,6 +452,20 @@ object ServerClient {
         timestamp: Long,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
+        // Instant path: send directly over active WebSocket (sub-second delivery!)
+        val wsPayload = JSONObject().apply {
+            put("type", "notification_live")
+            put("packageName", packageName)
+            put("appName", appName)
+            put("title", title)
+            put("text", text)
+            put("timestamp", timestamp)
+        }
+        if (sendWsJson(wsPayload)) {
+            onComplete?.invoke(true)
+            return
+        }
+        // Fallback: HTTP POST when WS is reconnecting
         val prefs = DevicePrefs(context)
         val body = JSONObject().apply {
             put("packageName", packageName)
@@ -445,6 +475,37 @@ object ServerClient {
             put("timestamp", timestamp)
         }
         postAuthed(context, "/api/devices/${prefs.deviceId}/notifications", body, onComplete)
+    }
+
+    fun pushCallAlertLive(context: Context, title: String, message: String) {
+        val ts = System.currentTimeMillis()
+        val wsPayload = JSONObject().apply {
+            put("type", "call_alert_live")
+            put("title", title)
+            put("message", message)
+            put("timestamp", ts)
+        }
+        if (!sendWsJson(wsPayload)) {
+            writeAlert(context, "new_call", title, message)
+        }
+    }
+
+    fun pushCallLogLive(entry: CallLogHelper.CallEntry) {
+        val wsPayload = JSONObject().apply {
+            put("type", "call_log_live")
+            put(
+                "call",
+                JSONObject().apply {
+                    put("id", entry.id)
+                    put("name", entry.name)
+                    put("number", entry.number)
+                    put("callType", entry.callType)
+                    put("durationSec", entry.durationSec)
+                    put("timestamp", entry.timestamp)
+                }
+            )
+        }
+        sendWsJson(wsPayload)
     }
 
     fun syncAppUsage(
@@ -708,7 +769,7 @@ object ServerClient {
             .post(bytes.toRequestBody(mimeType.toMediaType()))
             .build()
 
-        httpClient.newCall(req).enqueue(object : Callback {
+        uploadClient.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 onComplete?.invoke(false)
             }
@@ -727,12 +788,26 @@ object ServerClient {
         sizeBytes: Int,
         onComplete: ((Boolean) -> Unit)? = null
     ) {
+        val ts = System.currentTimeMillis()
+        // Instant WS delivery so 10-second snapshots appear live in <1s without waiting for Stop!
+        val wsPayload = JSONObject().apply {
+            put("type", "snapshot_upload")
+            put("camera", camera)
+            put("mimeType", "image/jpeg")
+            put("sizeBytes", sizeBytes)
+            put("imageB64", imageB64)
+            put("timestamp", ts)
+        }
+        if (sendWsJson(wsPayload)) {
+            onComplete?.invoke(true)
+            return
+        }
         val body = JSONObject().apply {
             put("camera", camera)
             put("mimeType", "image/jpeg")
             put("sizeBytes", sizeBytes)
             put("imageB64", imageB64)
-            put("timestamp", System.currentTimeMillis())
+            put("timestamp", ts)
         }
         postAuthed(context, "/api/devices/${DevicePrefs(context).deviceId}/snapshots", body, onComplete)
     }
@@ -791,7 +866,7 @@ object ServerClient {
             .post(bytes.toRequestBody(mediaType))
             .build()
 
-        httpClient.newCall(req).enqueue(object : Callback {
+        uploadClient.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 onComplete?.invoke(false)
             }

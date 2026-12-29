@@ -81,7 +81,13 @@ export default function CallsTab({ device, lastEvent, refreshTick }) {
   }, [device?.id, refreshTick]);
 
   useEffect(() => {
-    if (lastEvent?.type === 'call_logs_updated' && lastEvent?.deviceId === device?.id) {
+    if (!lastEvent || lastEvent.deviceId !== device?.id) return;
+    if (lastEvent.type === 'call_log_added' && lastEvent.call) {
+      setLogs((prev) => {
+        if (prev.some((c) => c.id === lastEvent.call.id)) return prev;
+        return [lastEvent.call, ...prev];
+      });
+    } else if (lastEvent.type === 'call_logs_updated') {
       fetchLogs();
     }
   }, [lastEvent, device?.id]);

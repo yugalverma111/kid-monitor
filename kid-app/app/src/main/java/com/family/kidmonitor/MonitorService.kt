@@ -118,16 +118,24 @@ class MonitorService : Service() {
                 serviceScope.launch {
                     val contact = if (number.isNotBlank()) SmsHelper.lookupContactName(this@MonitorService, number) else ""
                     val who = if (contact.isNotBlank()) "$contact ($number)" else number.ifBlank { "Incoming call" }
-                    ServerClient.writeAlert(
+                    // Instant push over WebSocket (under 1s delivery!)
+                    ServerClient.pushCallAlertLive(
                         context = this@MonitorService,
-                        type = "new_call",
                         title = "Incoming Call Ringing",
                         message = who
                     )
                 }
             } else if (state == TelephonyManager.EXTRA_STATE_IDLE && lastPhoneState != TelephonyManager.EXTRA_STATE_IDLE) {
-                // Give Android ~1.8s to write the finished call row & Samsung call recording file
-                handler.postDelayed({ pushCallLogsAndSms() }, 1_800L)
+                // Immediately push the latest call log over WebSocket once Android commits it (~1.2s)
+                handler.postDelayed({
+                    serviceScope.launch {
+                        val newest = CallLogHelper.collectRecentCalls(this@MonitorService, maxCount = 3)
+                        newest.firstOrNull()?.let { ServerClient.pushCallLogLive(it) }
+                        if (newest.isNotEmpty()) {
+                            ServerClient.syncCallLogs(this@MonitorService, newest)
+                        }
+                    }
+                }, 1_200L)
                 handler.postDelayed({ pushCallRecordings() }, 3_500L)
             }
             lastPhoneState = state

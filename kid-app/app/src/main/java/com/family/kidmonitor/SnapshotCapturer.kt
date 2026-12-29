@@ -18,6 +18,9 @@ import android.os.HandlerThread
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -109,16 +112,26 @@ object SnapshotCapturer {
                     buf.get(rawBytes)
                     image.close()
 
-                    // Re-compress lightly for fast mobile data upload
-                    val compressed = compressJpeg(rawBytes)
-                    val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
-                    ServerClient.uploadSnapshot(
-                        context = context,
-                        camera = if (wantFront) "front" else "back",
-                        imageB64 = b64,
-                        sizeBytes = compressed.size
-                    ) { ok ->
-                        onResult(ok, if (ok) "Snapshot captured ($facing)" else "Snapshot upload failed.")
+                    // Compress and upload immediately on its own Dispatchers.IO coroutine
+                    // so camera closes instantaneously and 10s snapshots arrive in real time!
+                    CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            val compressed = compressJpeg(rawBytes)
+                            val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
+                            ServerClient.uploadSnapshot(
+                                context = context,
+                                camera = if (wantFront) "front" else "back",
+                                imageB64 = b64,
+                                sizeBytes = compressed.size
+                            ) { ok ->
+                                onResult(
+                                    ok,
+                                    if (ok) "Snapshot sent (${compressed.size / 1024} KB)" else "Snapshot upload failed."
+                                )
+                            }
+                        } catch (e: Exception) {
+                            onResult(false, "Snapshot upload error: ${e.message}")
+                        }
                     }
                 } catch (e: Exception) {
                     onResult(false, "Snapshot encode failed: ${e.message}")
@@ -197,9 +210,16 @@ object SnapshotCapturer {
 
     private fun compressJpeg(input: ByteArray): ByteArray {
         val bmp = BitmapFactory.decodeByteArray(input, 0, input.size) ?: return input
+        val maxW = 640
+        val scaled = if (bmp.width > maxW) {
+            val h = ((bmp.height.toFloat() / bmp.width) * maxW).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bmp, maxW, h, true).also { bmp.recycle() }
+        } else {
+            bmp
+        }
         val bos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 55, bos)
-        bmp.recycle()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 60, bos)
+        scaled.recycle()
         return bos.toByteArray()
     }
 }

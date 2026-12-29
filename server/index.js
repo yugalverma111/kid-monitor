@@ -57,16 +57,61 @@ app.use((req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Auth Helpers
+// Auth Helpers (Stateless HMAC tokens survive Render free-tier restarts!)
 // ---------------------------------------------------------------------------
+const TOKEN_SECRET = crypto
+  .createHash('sha256')
+  .update(
+    `${process.env.SESSION_SECRET || 'kidmonitor-local-secret'}::${process.env.ADMIN_PASSWORD || 'admin123'}::${process.env.ADMIN_EMAIL || 'admin@kidmonitor.local'}`
+  )
+  .digest();
+
 function extractBearerToken(req) {
   const header = req.headers.authorization || '';
   if (header.startsWith('Bearer ')) return header.slice(7).trim();
   return null;
 }
 
+function signSessionToken(user) {
+  const payload = Buffer.from(
+    JSON.stringify({ uid: user.id, email: user.email, iat: Date.now() })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
+  return `km1.${payload}.${sig}`;
+}
+
+function verifySignedSessionToken(token) {
+  if (!token || !token.startsWith('km1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payload, sig] = parts;
+  const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  const data = safeJsonParse(Buffer.from(payload, 'base64url').toString('utf8'), null);
+  if (!data?.email) return null;
+  return data;
+}
+
+function getDefaultUser() {
+  return db.prepare('SELECT id, email, created_at FROM users ORDER BY id ASC LIMIT 1').get() || null;
+}
+
 function getUserByToken(token) {
   if (!token) return null;
+  // 1) Check stateless HMAC token (survives Render free-tier SQLite resets!)
+  const signed = verifySignedSessionToken(token);
+  if (signed) {
+    const byEmail = db
+      .prepare('SELECT id, email, created_at FROM users WHERE email = ?')
+      .get(String(signed.email).toLowerCase());
+    if (byEmail) return byEmail;
+    return getDefaultUser();
+  }
+  // 2) Legacy SQLite session fallback
   const row = db
     .prepare(
       `SELECT u.id, u.email, u.created_at
@@ -78,9 +123,43 @@ function getUserByToken(token) {
   return row || null;
 }
 
-function getDeviceByToken(token) {
+function getOrAutoRegisterDevice(token, meta = {}) {
   if (!token) return null;
-  return db.prepare('SELECT * FROM devices WHERE device_token = ?').get(token) || null;
+  const existing = db.prepare('SELECT * FROM devices WHERE device_token = ?').get(token);
+  if (existing) return existing;
+
+  // Auto-re-register previously paired device after Render free-tier DB wipe!
+  const devId = String(meta.deviceId || '').trim();
+  if (!devId) return null;
+  const owner = getDefaultUser();
+  if (!owner) return null;
+
+  const now = Date.now();
+  const name = String(meta.name || meta.model || 'Samsung Galaxy S23 FE');
+  const model = String(meta.model || 'SM-S711B');
+  const androidVersion = String(meta.androidVersion || '');
+  const appVersion = String(meta.appVersion || '6.2');
+
+  db.prepare(
+    `INSERT INTO devices (
+       id, user_id, device_token, name, model, android_version, app_version,
+       online, last_seen_millis, paired_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       device_token = excluded.device_token,
+       online = 1,
+       last_seen_millis = excluded.last_seen_millis`
+  ).run(devId, owner.id, token, name, model, androidVersion, appVersion, now, now);
+
+  const row = db.prepare('SELECT * FROM devices WHERE id = ?').get(devId);
+  if (row) {
+    broadcastToUser(owner.id, { type: 'device_updated', device: formatDeviceRow(row) });
+  }
+  return row || null;
+}
+
+function getDeviceByToken(token, meta = {}) {
+  return getOrAutoRegisterDevice(token, meta);
 }
 
 function requireParent(req, res, next) {
@@ -91,7 +170,14 @@ function requireParent(req, res, next) {
 }
 
 function requireDevice(req, res, next) {
-  const device = getDeviceByToken(extractBearerToken(req));
+  const meta = {
+    deviceId: req.params.deviceId || req.headers['x-device-id'],
+    name: req.headers['x-device-name'],
+    model: req.headers['x-device-model'],
+    androidVersion: req.headers['x-android-version'],
+    appVersion: req.headers['x-app-version'],
+  };
+  const device = getDeviceByToken(extractBearerToken(req), meta);
   if (!device) return res.status(401).json({ error: 'Invalid device token.' });
   if (req.params.deviceId && device.id !== req.params.deviceId) {
     return res.status(403).json({ error: 'Token does not match deviceId.' });
@@ -112,7 +198,7 @@ function requireParentOrDevice(req, res, next) {
     req.device = dev;
     return next();
   }
-  const device = getDeviceByToken(token);
+  const device = getDeviceByToken(token, { deviceId: req.params.deviceId });
   if (device && device.id === req.params.deviceId) {
     req.device = device;
     return next();
@@ -121,13 +207,9 @@ function requireParentOrDevice(req, res, next) {
 }
 
 function createSession(userId) {
-  const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)').run(
-    token,
-    userId,
-    Date.now()
-  );
-  return token;
+  const user = db.prepare('SELECT id, email FROM users WHERE id = ?').get(userId);
+  if (!user) return crypto.randomBytes(32).toString('hex');
+  return signSessionToken(user);
 }
 
 function generateSixDigitCode() {
@@ -230,7 +312,13 @@ wss.on('connection', (ws, req) => {
   }
 
   if (role === 'device') {
-    const device = getDeviceByToken(token);
+    const device = getDeviceByToken(token, {
+      deviceId: url.searchParams.get('deviceId'),
+      name: url.searchParams.get('name'),
+      model: url.searchParams.get('model'),
+      androidVersion: url.searchParams.get('androidVersion'),
+      appVersion: url.searchParams.get('appVersion'),
+    });
     if (!device) {
       ws.close(4001, 'Unauthorized');
       return;
@@ -238,6 +326,16 @@ wss.on('connection', (ws, req) => {
     const deviceId = device.id;
     addSocket(deviceSockets, deviceId, ws);
     ws.send(JSON.stringify({ type: 'connected', role: 'device', deviceId }));
+
+    // Immediately mark device online & push to parent dashboard
+    db.prepare('UPDATE devices SET online = 1, last_seen_millis = ? WHERE id = ?').run(
+      Date.now(),
+      deviceId
+    );
+    const refreshed = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId);
+    if (refreshed) {
+      broadcastToUser(device.user_id, { type: 'device_updated', device: formatDeviceRow(refreshed) });
+    }
 
     // Push latest controls & geofences right on connect
     sendJson(ws, {
@@ -260,6 +358,97 @@ wss.on('connection', (ws, req) => {
         msg.type === 'ice_candidate'
       ) {
         broadcastToUser(device.user_id, { ...msg, from: 'kid', deviceId });
+      } else if (msg.type === 'notification_live') {
+        const ts = Number(msg.timestamp || Date.now());
+        const pkg = String(msg.packageName || '');
+        const appName = String(msg.appName || pkg || 'App');
+        const title = String(msg.title || '');
+        const text = String(msg.text || '');
+        const result = db
+          .prepare(
+            `INSERT INTO notifications (device_id, package_name, app_name, title, text, timestamp)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .run(deviceId, pkg, appName, title, text, ts);
+        broadcastToUser(device.user_id, {
+          type: 'notification_added',
+          deviceId,
+          notification: {
+            id: String(result.lastInsertRowid),
+            packageName: pkg,
+            appName,
+            title,
+            text,
+            timestamp: ts,
+          },
+        });
+      } else if (msg.type === 'call_alert_live') {
+        const ts = Number(msg.timestamp || Date.now());
+        const title = String(msg.title || 'Incoming Call');
+        const message = String(msg.message || '');
+        const resAlert = db
+          .prepare(
+            `INSERT INTO alerts (device_id, type, title, message, timestamp) VALUES (?, 'new_call', ?, ?, ?)`
+          )
+          .run(deviceId, title, message, ts);
+        db.prepare(
+          `INSERT INTO notifications (device_id, package_name, app_name, title, text, timestamp)
+           VALUES (?, 'com.android.phone', 'Phone Call', ?, ?, ?)`
+        ).run(deviceId, title, message, ts);
+        broadcastToUser(device.user_id, {
+          type: 'alert_added',
+          deviceId,
+          alert: { id: String(resAlert.lastInsertRowid), type: 'new_call', title, message, timestamp: ts },
+        });
+        broadcastToUser(device.user_id, {
+          type: 'notification_added',
+          deviceId,
+          notification: {
+            id: `call_alert_${ts}`,
+            packageName: 'com.android.phone',
+            appName: 'Phone Call',
+            title,
+            text: message,
+            timestamp: ts,
+          },
+        });
+      } else if (msg.type === 'call_log_live' && msg.call) {
+        const c = msg.call;
+        const extId = String(c.id || `${c.number || ''}_${c.timestamp || Date.now()}`);
+        const name = String(c.name || '').trim();
+        const number = String(c.number || 'Unknown').trim();
+        const callType = String(c.callType || 'Incoming');
+        const durationSec = Math.max(0, Number(c.durationSec || 0));
+        const ts = Number(c.timestamp || Date.now());
+        db.prepare(
+          `INSERT OR IGNORE INTO call_logs (device_id, external_id, name, number, call_type, duration_sec, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(deviceId, extId, name, number, callType, durationSec, ts);
+        const callObj = { id: extId, name, number, callType, durationSec, timestamp: ts };
+        broadcastToUser(device.user_id, { type: 'call_log_added', deviceId, call: callObj });
+        broadcastToUser(device.user_id, { type: 'call_logs_updated', deviceId, added: 1 });
+      } else if (msg.type === 'snapshot_upload' && msg.imageB64) {
+        const camera = String(msg.camera || 'front');
+        const mimeType = String(msg.mimeType || 'image/jpeg');
+        const imageB64 = String(msg.imageB64);
+        const sizeBytes = Math.max(0, Number(msg.sizeBytes || Math.floor(imageB64.length * 0.75)));
+        const ts = Number(msg.timestamp || Date.now());
+        const resSnap = db
+          .prepare(
+            `INSERT INTO snapshots (device_id, camera, mime_type, size_bytes, image_b64, timestamp)
+             VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .run(deviceId, camera, mimeType, sizeBytes, imageB64, ts);
+        db.prepare(
+          `DELETE FROM snapshots WHERE device_id = ? AND id NOT IN (
+             SELECT id FROM snapshots WHERE device_id = ? ORDER BY timestamp DESC LIMIT 120
+           )`
+        ).run(deviceId, deviceId);
+        broadcastToUser(device.user_id, {
+          type: 'snapshot_added',
+          deviceId,
+          snapshot: { id: Number(resSnap.lastInsertRowid), camera, mimeType, sizeBytes, imageB64, timestamp: ts },
+        });
       }
     });
 

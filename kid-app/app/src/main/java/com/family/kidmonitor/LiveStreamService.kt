@@ -19,8 +19,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -40,22 +43,8 @@ class LiveStreamService : Service() {
     private var webRtcManager: WebRtcManager? = null
     private var streamWakeLock: PowerManager.WakeLock? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val snapshotHandler = Handler(Looper.getMainLooper())
-    private var snapshotFacing: String = "front"
-    private var snapshotIntervalMs: Long = 60_000L
+    private var snapshotJob: Job? = null
     private var autoSnapshotActive: Boolean = false
-
-    private val autoSnapshotRunnable = object : Runnable {
-        override fun run() {
-            if (!autoSnapshotActive || !prefs.isPaired) return
-            serviceScope.launch {
-                SnapshotCapturer.captureSingle(this@LiveStreamService, snapshotFacing) { ok, msg ->
-                    pushStatus(if (ok) "idle" else "error", null, null, msg)
-                }
-            }
-            snapshotHandler.postDelayed(this, snapshotIntervalMs)
-        }
-    }
 
     private val wsListener = object : ServerClient.WsEventListener {
         override fun onCommand(action: String, facing: String) {
@@ -63,13 +52,18 @@ class LiveStreamService : Service() {
         }
 
         override fun onAutoSnapshotCommand(enabled: Boolean, facing: String, intervalSec: Int) {
-            snapshotHandler.post {
-                snapshotHandler.removeCallbacks(autoSnapshotRunnable)
-                autoSnapshotActive = enabled
-                snapshotFacing = facing
-                snapshotIntervalMs = (intervalSec.coerceAtLeast(10) * 1000L)
-                if (enabled) {
-                    snapshotHandler.post(autoSnapshotRunnable)
+            snapshotJob?.cancel()
+            snapshotJob = null
+            autoSnapshotActive = enabled
+            if (enabled) {
+                val safeIntervalMs = intervalSec.coerceAtLeast(10) * 1000L
+                snapshotJob = serviceScope.launch {
+                    while (isActive && autoSnapshotActive && prefs.isPaired) {
+                        SnapshotCapturer.captureSingle(this@LiveStreamService, facing) { ok, msg ->
+                            pushStatus(if (ok) "idle" else "error", null, null, msg)
+                        }
+                        delay(safeIntervalMs)
+                    }
                 }
             }
         }
@@ -168,7 +162,8 @@ class LiveStreamService : Service() {
 
     override fun onDestroy() {
         autoSnapshotActive = false
-        snapshotHandler.removeCallbacks(autoSnapshotRunnable)
+        snapshotJob?.cancel()
+        snapshotJob = null
         ServerClient.removeWsListener(wsListener)
         ringAlarmHelper.stop()
         webRtcManager?.release()

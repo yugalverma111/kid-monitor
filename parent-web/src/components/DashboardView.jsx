@@ -66,12 +66,26 @@ export default function DashboardView({ user, dark, onToggleTheme, onSignOut }) 
   }
 
   const [devices, setDevices] = useState([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState(null);
+  const [selectedDeviceId, setSelectedDeviceId] = useState(() => {
+    try {
+      return localStorage.getItem('km_selected_device_id') || null;
+    } catch {
+      return null;
+    }
+  });
   const [activeTab, setActiveTab] = useState('overview');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [pairOpen, setPairOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    try {
+      if (selectedDeviceId) localStorage.setItem('km_selected_device_id', selectedDeviceId);
+    } catch {
+      // Ignore
+    }
+  }, [selectedDeviceId]);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 10_000);
